@@ -11,9 +11,9 @@ sidebarTitle: 分布式锁
 
 ---
 
-## 1. 搞懂最基本的加锁和解锁
+## 1. 核心原理：加锁与解锁就两件事
 
-### 1.1 正确的加锁姿势
+### 1.1 加锁命令
 
 加锁最核心的命令就一行：
 
@@ -21,16 +21,16 @@ sidebarTitle: 分布式锁
 SET lock:order:10086 "随机UUID" NX PX 10000
 ```
 
-* **`lock:order:10086`**：锁的名字，锁哪个资源就填谁（比如某个订单、某个用户、某个商品）。
-* **`"随机UUID"`**：钥匙的标记。必须每人生成一个唯一的随机数（比如 UUID），**用来证明“这把锁是我加的”**。
+* **`lock:order:10086`**：锁的名字，锁哪个资源就填谁（比如某个商品、某个用户）。
+* **`"随机UUID"`**：钥匙的标记。每人生成一个唯一的随机数（比如 UUID），**用来证明“这把锁是我加的”**。
 * **`NX`**：只有 key 不存在时才写入。如果别人已经加锁了，命令返回失败。
-* **`PX 10000`**：10 秒后自动删除。防止你的程序突然死机崩溃，锁永远不释放导致死锁。
+* **`PX 10000`**：10 秒后自动删除。防止程序突然死机崩溃，锁永远不释放导致死锁。
 
 > **千万不要分两步写**（先 `SETNX` 再 `EXPIRE`）：如果刚执行完第一步服务器突然断电，过期时间没设成功，锁就永远死在 Redis 里了。
 
 ### 1.2 为什么解锁必须用 Lua 脚本？
 
-释放锁不是直接 `DEL lock:order:10086`，因为直接删除会发生**误删别人的锁**：
+释放锁不能直接 `DEL lock:order:10086`，因为直接删除会**误删别人的锁**：
 
 1. 线程 A 拿到锁，设置了 10 秒超时。
 2. 线程 A 业务太慢（比如调外部接口花了 12 秒），10 秒一到，Redis 自动把锁删了。
@@ -39,7 +39,7 @@ SET lock:order:10086 "随机UUID" NX PX 10000
 
 为了安全释放，必须先检查：**“当前锁里的值是不是我当初存的 UUID？是才删，不是不删”**。
 
-这两步必须放在一个 Lua 脚本里发给 Redis 执行，保证原子性：
+这两步必须放在一个 Lua 脚本里发给 Redis 原子执行：
 
 ```lua
 -- 如果值匹配，说明是自己加的锁，执行删除；否则返回 0
@@ -52,28 +52,32 @@ end
 
 ---
 
-## 2. 为什么实际项目都用 Redisson？
+## 2. 锁的 Key 怎么起？（防止锁太大或锁太小）
 
-自己手写 `SET NX PX` + Lua 脚本，虽然原理简单，但实际写业务时会遇到三个很恶心的问题：
+实际开发中，Key 的粒度设计极其关键：
+* **锁太粗**：比如直接写 `lock:order` 或 `lock:stock`。结果一个人下单，全平台所有用户都在排队，系统并发瞬间跌为 0。
+* **锁太细或没锁对**：锁了非唯一标识，并发冲突根本没拦住。
 
-1. **不可重入**：如果方法 A 拿了锁，调方法 B 时方法 B 也想拿这把锁，自己就把自己卡死了。
-2. **锁提前过期了怎么办？** 业务偶尔卡顿超时，锁被 Redis 删了，后面的并发直接冲进来。
-3. **加锁等待太麻烦**：如果没抢到锁，只能写个 `while` 循环不断去查 Redis，非常浪费 CPU 和网络。
+**命名铁律**：**`业务前缀 + 最小冲突资源唯一ID`**
+
+| 业务场景 | 推荐 Key 格式 | 说明 |
+| :--- | :--- | :--- |
+| **商品扣库存** | `lock:sku:stock:10086` | 精确到单品 SKU，买不同商品的用户互不影响 |
+| **用户防重复点击** | `lock:order:submit:user:888` | 精确到单用户，只拦住该用户自己的连击 |
+| **第三方支付回调** | `lock:pay:callback:sn:20261016001` | 精确到具体支付流水号，防微信/支付宝重复通知 |
+| **整点定时任务抢占** | `job:lock:daily:settlement:20261016` | 带上任务名与日期，只保证当天任务单实例执行 |
 
 ---
 
-## 3. Redisson 看门狗（Watchdog）：自动续期机制
+## 3. Redisson 与看门狗（自动续期机制）
 
-### 3.1 为什么需要看门狗？
+自己手写 `SET NX PX` 适合简单场景，但实际业务里往往需要处理**可重入**和**业务超时自动续期**，通常直接用成熟的 Redisson。
 
-在分布式环境下，锁的超时时间极难把控：
-* **设太短**：万一网络卡一下或业务稍微复杂点，锁提前过期被 Redis 删了，其他线程趁虚而入，并发混乱。
-* **设太长**：如果某台服务器突然断电宕机，其他机器就得硬生生等几十分钟才能拿到锁。
+### 3.1 看门狗怎么跑的？
 
-看门狗机制的思路非常巧妙：**“预先给个合理的初始时间（默认 30 秒），只要你的线程还在正常跑，后台定时任务就定期去把锁的寿命重新加满；一旦程序崩溃宕机，后台任务消失，30 秒后锁自动释放。”**
+业务执行时间往往很难提前猜准：设短了怕锁提前飞掉，设长了怕机器宕机其他人傻等。
 
-### 3.2 看门狗怎么工作的？
-
+看门狗的逻辑非常省心：
 ```mermaid
 sequenceDiagram
     autonumber
@@ -81,53 +85,43 @@ sequenceDiagram
     participant Watchdog as Redisson 看门狗 (后台定时器)
     participant Redis as Redis 服务端
 
-    App->>Redis: 加锁成功 (默认初始 TTL = 30 秒)
-    App->>Watchdog: 启动后台定时任务
+    App->>Redis: 加锁成功 (默认初始超时 = 30 秒)
+    App->>Watchdog: 启动后台定时器
     
     Note over Watchdog: 每隔 10 秒 (30s 的 1/3) 检查一次
-    loop 只要业务还在执行
-        Watchdog->>Redis: 发送续期脚本：检查如果是我的锁，重置 TTL 为 30 秒
+    loop 只要业务还在跑
+        Watchdog->>Redis: 检查锁还在不在，在就把超时重新续回 30 秒
         Redis-->>Watchdog: 续期成功
     end
 
-    App->>Redis: 业务执行完毕，调用 unlock() 释放锁
-    App->>Watchdog: 停止后台定时任务
+    App->>Redis: 业务做完，执行 unlock()
+    App->>Watchdog: 停止后台定时器
 ```
 
-1. **初始时间**：加锁成功后，默认在 Redis 里设置 `30 秒` 的过期时间。
-2. **续期间隔**：看门狗每隔 `10 秒`（即超时时间的 $1/3$）向 Redis 发送一段 Lua 脚本，检查只要锁还是当前线程持有的，就把 TTL 重新刷新为 30 秒。
-3. **防死锁保障**：如果服务器突发断电、物理宕机或者进程被 `kill -9`，看门狗后台任务自然停止，Redis 里的锁在最多 30 秒后由于租约自然到期消失，不会引发死锁。
+* **初始给 30 秒**：只要线程还在执行，后台每隔 10 秒（$30/3$）自动续回 30 秒。
+* **宕机兜底**：如果服务器突发断电宕机，后台任务消失，30 秒后锁自动失效，绝不死锁。
 
-### 3.3 【最容易踩的坑】看门狗什么时候会失效？
+### 3.2 【最容易踩的坑】什么时候看门狗会失效？
 
-很多初学者用 Redisson 时发现*“锁还是提前过期了”*，99% 是因为写了下面这种代码：
+只要你在代码里**手动传了超时时间 `leaseTime`**，看门狗就会被彻底关闭！
 
 ```java
-// 错误示范：手动传了具体的超时时间 (leaseTime)
+// 踩坑示范：一旦传了大于 0 的数值，看门狗彻底罢工！到点直接硬删锁！
 lock.lock(10, TimeUnit.SECONDS); 
-// 或者
 lock.tryLock(3, 10, TimeUnit.SECONDS);
+
+// 正确姿势：想用看门狗就别传超时时间，或者传 -1
+lock.lock(); 
+lock.tryLock(3, -1, TimeUnit.SECONDS);
 ```
-
-> **致命细节**：**一旦你在参数里显式传入了大于 0 的 `leaseTime`（比如 10 秒），Redisson 就会彻底关闭看门狗机制！** 到点直接硬性删除锁，不再进行任何续期。
-
-#### 正确写法对比：
-
-| 写法 | 是否开启看门狗 | 适用场景 |
-| :--- | :--- | :--- |
-| `lock.lock()` | **开启** | 执行时间不固定的核心业务 |
-| `lock.tryLock(waitTime, -1, TimeUnit.SECONDS)` | **开启**（`leaseTime` 传 -1） | 需要等待锁、但业务耗时不固定的场景 |
-| `lock.tryLock(0, 10, TimeUnit.SECONDS)` | **关闭**（固定 10 秒超时） | 接口防刷、防重复点击等轻量场景 |
 
 ---
 
-## 4. 实际项目中怎么用？（最常用的 2 个场景）
+## 4. 实际项目中怎么用？（两种最常用的姿势）
 
-### 场景一：接口防重复点击（防重提交）
+### 姿势一：原生 tryLock（适合轻量防重与定时任务）
 
-用户在页面快速双击“提交订单”，或者手机弱网自动重试，会导致后端瞬间收到两条一模一样的请求。
-
-#### 做法：直接用 Redisson 的 tryLock 快速拦截
+#### 场景 A：接口防用户连击提交订单
 
 ```java
 @Service
@@ -137,29 +131,23 @@ public class OrderService {
     private RedissonClient redissonClient;
 
     public String submitOrder(String userId, OrderDTO orderDTO) {
-        // 1. 锁粒度：按“用户ID + 请求防重Token”定义锁 key
-        String lockKey = "lock:order:submit:" + userId + ":" + orderDTO.getRequestToken();
+        String lockKey = "lock:order:submit:user:" + userId;
         RLock lock = redissonClient.getLock(lockKey);
 
         try {
-            // 参数含义：
-            // waitTime = 0: 抢不到立刻返回 false，不排队、不等待
-            // leaseTime = 10 秒: 最多锁 10 秒，10 秒后自动释放（足够防重复了）
-            boolean acquired = lock.tryLock(0, 10, TimeUnit.SECONDS);
-            
+            // waitTime = 0: 抢不到立刻放弃，不排队
+            // leaseTime = 5 秒: 防重复点击不需要太久，5 秒足够
+            boolean acquired = lock.tryLock(0, 5, TimeUnit.SECONDS);
             if (!acquired) {
-                // 拿不到锁说明前一个请求正在处理中
-                return "请勿重复点击，订单正在处理中";
+                return "请勿重复点击，正在处理中";
             }
 
-            // 2. 正常业务逻辑：扣减库存、落单
-            return doCreateOrder(orderDTO);
+            return doSubmit(orderDTO);
 
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return "系统繁忙";
         } finally {
-            // 3. 记得只释放当前线程持有的锁
             if (lock.isHeldByCurrentThread()) {
                 lock.unlock();
             }
@@ -168,48 +156,33 @@ public class OrderService {
 }
 ```
 
----
-
-### 场景二：定时任务防多台机器重复执行
-
-项目部署了 3 台机器，代码里配了 `@Scheduled(cron = "0 0 2 * * ?")` 每天凌晨 2 点跑批。由于每台机器都会到点触发，如果不加锁，3 台机器就会同时执行一遍。
-
-#### 做法：无等待抢占，抢到的机器执行，没抢到的直接跳过
+#### 场景 B：集群定时任务防多台机器重复跑
 
 ```java
 @Component
-public class DailySettlementJob {
-
-    private static final Logger log = LoggerFactory.getLogger(DailySettlementJob.class);
+public class DailyJob {
 
     @Autowired
     private RedissonClient redissonClient;
 
-    // 每天凌晨 2 点执行
     @Scheduled(cron = "0 0 2 * * ?")
     public void runJob() {
-        String lockKey = "job:daily:settlement";
-        RLock lock = redissonClient.getLock(lockKey);
+        RLock lock = redissonClient.getLock("job:lock:daily:settlement");
 
         try {
-            // waitTime = 0：尝试抢锁，抢不到直接返回 false，不排队
-            // leaseTime = 30 分钟：防止执行太久，最长锁 30 分钟
-            boolean isLeader = lock.tryLock(0, 30, TimeUnit.MINUTES);
-            
-            if (!isLeader) {
-                log.info("其他机器已经在跑这个定时任务了，当前机器直接跳过");
-                return;
+            // waitTime = 0: 抢不到直接跳过，绝不排队
+            // leaseTime = 30 分钟: 设置合理上限防死锁
+            if (lock.tryLock(0, 30, TimeUnit.MINUTES)) {
+                try {
+                    doHeavyJob();
+                } finally {
+                    lock.unlock();
+                }
+            } else {
+                // 其他机器已经在跑了，自己直接退出
             }
-
-            log.info("抢锁成功，开始跑批...");
-            executeHeavyTask();
-
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-        } finally {
-            if (lock.isHeldByCurrentThread()) {
-                lock.unlock();
-            }
         }
     }
 }
@@ -217,20 +190,74 @@ public class DailySettlementJob {
 
 ---
 
-## 5. 实际开发中最容易踩的 2 个大坑
+### 姿势二：优雅消灭模板代码（封装通用锁工具）
 
-### 坑 1：锁在事务提交前就释放了（严重超卖）
-
-这是面试和实际生产中最常爆雷的坑：
+在实际团队开发中，每次手写 8 行 `try-finally` 既啰嗦又容易漏掉 `unlock`。可以封装一个函数式小工具：
 
 ```java
-// 错误写法！
+@Component
+public class RedisLockTemplate {
+
+    @Autowired
+    private RedissonClient redissonClient;
+
+    /**
+     * 自动加锁并执行业务，执行完自动安全释放
+     */
+    public <T> T execute(String lockKey, long waitTime, TimeUnit unit, Supplier<T> supplier) {
+        RLock lock = redissonClient.getLock(lockKey);
+        boolean locked = false;
+        try {
+            // leaseTime 传 -1，默认开启看门狗自动续期
+            locked = lock.tryLock(waitTime, -1, unit);
+            if (!locked) {
+                throw new RuntimeException("系统繁忙，获取锁失败");
+            }
+            return supplier.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("加锁被中断", e);
+        } finally {
+            if (locked && lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+    }
+}
+```
+
+业务调用变得极其清爽：
+
+```java
+@Autowired
+private RedisLockTemplate lockTemplate;
+
+public void reduceStock(Long skuId, int count) {
+    String lockKey = "lock:sku:stock:" + skuId;
+    
+    // 一行搞定加锁、业务执行、自动释放
+    lockTemplate.execute(lockKey, 3, TimeUnit.SECONDS, () -> {
+        return doDeductStock(skuId, count);
+    });
+}
+```
+
+---
+
+## 5. 最容易被坑的 2 个真实生产问题
+
+### 坑 1：锁在事务提交前就释放了（最经典的超卖事故）
+
+这是很多老手也会阴沟翻船的经典 BUG：
+
+```java
+// 错误示范！
 @Transactional
 public void deductStock(Long skuId) {
     RLock lock = redissonClient.getLock("lock:" + skuId);
     lock.lock();
     try {
-        // 查库存、改库存
+        // 查库存、减库存
     } finally {
         lock.unlock(); // 锁在这里释放了！
     }
@@ -238,27 +265,26 @@ public void deductStock(Long skuId) {
 }
 ```
 
-**为什么会出事故？**
-1. 线程 A 把锁解开了。
-2. 此时线程 A 的数据库事务**还没提交**！
-3. 线程 B 瞬间拿到锁冲了进来，查数据库，读到的**依然是线程 A 还没提交的旧库存**！
-4. 两个人扣了同一份库存，超卖产生。
+* **事故经过**：
+  1. 线程 A 锁解开了。
+  2. 此时线程 A 的数据库事务**还没提交**！
+  3. 线程 B 瞬间拿到锁冲了进来，查数据库，读到的**依然是线程 A 还没提交的旧库存**！
+  4. 两人重复扣减，超卖产生。
 
-**正确解法：**
-把加锁的范围放到事务的外层，保证**事务提交完成之后，再去解开锁**。
+* **解决方案（外锁内事务）**：
+  加锁的范围必须放在事务的**最外层**，确保数据库事务彻底 `commit` 之后，再去解开分布式锁。
 
 ```java
-// 正确做法：锁在外层，事务在内层
+// 正确姿势：锁在外层，事务在内层
 public void safeDeduct(Long skuId) {
     RLock lock = redissonClient.getLock("lock:" + skuId);
     lock.lock();
     try {
-        // 在锁的保护下，调用开启事务的方法
-        // 或者使用 TransactionTemplate 编程式事务
+        // 在锁内调用带 @Transactional 的方法，或者用 TransactionTemplate
         transactionTemplate.execute(status -> {
             doDeductInDb(skuId);
             return null;
-        }); // 事务在这里已经彻底 commit 了
+        }); // 事务在这里已经彻底完成 commit 了
     } finally {
         lock.unlock(); // 再释放锁，万无一失
     }
@@ -267,33 +293,33 @@ public void safeDeduct(Long skuId) {
 
 ---
 
-### 坑 2：以为加了分布式锁就万事大吉，数据库不做兜底
+### 坑 2：Redis 主从切换丢锁，怎么办？
 
-很多人以为加了分布式锁，数据库就可以随便写 `update stock = 0` 了。
+很多面试和技术方案评审都会问：
+> “Redis 主从同步是异步的。主节点刚加上锁，还没同步给从节点就挂了；从节点升级为新主节点，上面根本没有这把锁，并发又冲进来了，怎么办？”
 
-千万别这么做！因为：
-* Redis 可能会主从切换（主节点刚拿到锁还没来得及同步给从节点就挂了，从节点变成新主节点，别人又能拿到同一把锁）。
-* 极端网络抖动或长时间 GC 停顿，锁也可能被动失效。
-
-**生产军规**：
-分布式锁是第一道防线，用来挡住绝大部分并发并发冲撞。
-但涉及钱和核心库存，**数据库更新语句必须自带条件兜底（乐观锁 / 条件更新）**：
+* **有人说用 Redlock 算法？**
+  * 现实真相：**国内互联网大厂基本不用 Redlock**。它需要至少 5 个独立的 Redis 主节点，运维复杂度暴增，且无法解决网络延迟和 GC 暂停带来的问题，性价比极低。
+* **真实项目的最优解法**：
+  * **承认 Redis 锁并非 100% 绝对强一致**，它用来抵挡 99.99% 的高频并发冲撞。
+  * 剩下 0.01% 的主从切换极端情况，**必须由数据库通过唯一索引或带有条件的 SQL 语句做终极底线拦截**：
 
 ```sql
--- 减库存时必须加上 available_stock >= 扣减数量
-UPDATE goods_stock 
+-- 扣减库存必须带上 available_stock >= 1
+UPDATE sku_stock 
 SET available_stock = available_stock - 1 
 WHERE sku_id = 10086 AND available_stock >= 1;
 ```
 
-只要受影响行数为 0，就说明库存扣完了，直接回滚报错。这才是最终兜底的保险。
+只要受影响行数为 0，说明库存没了，直接回滚报错。**分布式锁做高速拦截，数据库做底线防线**，这才是工业界最扎实的闭环方案。
 
 ---
 
 ## 6. 快速备忘清单
 
-- [ ] 加锁命令用 `SET key uuid NX PX 10000`，绝不分两步。
-- [ ] 解锁必须用 Lua 脚本，先比对 uuid 再删除。
-- [ ] 实际业务优先用 Redisson，别自己手写造轮子。
-- [ ] 排查锁失效：先看是不是事务还没提交锁就释放了（外锁内事务）。
-- [ ] 核心资产防超卖：数据库 SQL 必须带 `where stock >= 1` 兜底。
+- [ ] 加锁命令用 `SET key uuid NX PX 10000`，绝对不分两步写。
+- [ ] 释放锁必须用 Lua 脚本比对 uuid，绝不直接 `DEL`。
+- [ ] Key 命名必须精确到最小冲突粒度（`前缀 + 资源ID`），严禁大范围粗粒度锁。
+- [ ] 用 Redisson 看门狗时，千万别手动传 `leaseTime` 参数，否则自动续期失效。
+- [ ] 检查代码：必须保证“锁在外层，事务在内层”，防止事务未提交锁先被释放。
+- [ ] 涉及资产与核心库存：数据库 SQL 必须带 `where stock >= 1` 兜底。
