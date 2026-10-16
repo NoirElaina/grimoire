@@ -1,9 +1,9 @@
 ---
-title: Redis 分布式锁深度解析与生产实践
+title: Redis 分布式锁
 sidebarTitle: 分布式锁
 ---
 
-# Redis 分布式锁：从内核机制到生产级高可用实践
+# Redis 分布式锁
 
 在分布式系统架构中，多个服务节点并发访问共享资源时，JVM 内存级别的并发控制原语（如 `synchronized`、`ReentrantLock`）无法跨越进程边界。分布式锁的目标是提供跨进程、跨节点的临界区互斥保证。
 
