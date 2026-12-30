@@ -174,79 +174,432 @@ body {
   }
 }
 
+/* ==========================================================================
+   Homepage — Editorial Luxury Minimalism + Fluid Ambient Motion
+   ========================================================================== */
+@keyframes homeRiseIn {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+@keyframes homeOrbDriftLeft {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(52px, -28px, 0) scale(1.08);
+  }
+}
+
+@keyframes homeOrbDriftRight {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-48px, 34px, 0) scale(1.06);
+  }
+}
+
+@keyframes homeDotPulse {
+  0%, 100% {
+    box-shadow: 0 0 0 3px rgba(44, 113, 234, 0.16);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(44, 113, 234, 0.05);
+  }
+}
+
+@keyframes homeTitleSheen {
+  0%, 100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
 .VPContent.is-home {
-  height: calc(100vh - var(--vp-nav-height));
+  position: relative;
   min-height: calc(100vh - var(--vp-nav-height));
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: transparent;
+  background:
+    radial-gradient(ellipse 68% 52% at 50% 18%, rgba(186, 218, 255, 0.34) 0%, transparent 72%),
+    linear-gradient(180deg, #fafcff 0%, #f3f7fd 56%, #eef4fc 100%);
+  overflow: hidden;
+  padding: 0;
+}
+
+/* Subtle architectural grid fading softly from center */
+.VPContent.is-home::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image:
+    linear-gradient(to right, rgba(30, 64, 115, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(30, 64, 115, 0.045) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse 62% 58% at 50% 48%, #000 18%, transparent 76%);
+  -webkit-mask-image: radial-gradient(ellipse 62% 58% at 50% 48%, #000 18%, transparent 76%);
+}
+
+/* Soft luminous center halo */
+.VPContent.is-home::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 48%;
+  width: min(820px, 90vw);
+  height: 360px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 0;
+  background: radial-gradient(
+    ellipse at center,
+    rgba(255, 255, 255, 0.86) 0%,
+    rgba(255, 255, 255, 0.28) 48%,
+    transparent 76%
+  );
+  filter: blur(22px);
+}
+
+/* Living ambient layer: drifting aurora clouds + interactive particle canvas */
+.home-ambient {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
   overflow: hidden;
 }
 
-.VPHome {
+.home-orb {
+  position: absolute;
+  border-radius: 999px;
+  filter: blur(76px);
+  will-change: transform;
+}
+
+.home-orb-left {
+  left: 8%;
+  top: 14%;
+  width: min(44vw, 520px);
+  height: min(44vw, 520px);
+  background: radial-gradient(
+    circle,
+    rgba(165, 209, 255, 0.34) 0%,
+    rgba(196, 224, 255, 0.12) 55%,
+    transparent 75%
+  );
+  animation: homeOrbDriftLeft 18s ease-in-out infinite;
+}
+
+.home-orb-right {
+  right: 8%;
+  bottom: 10%;
+  width: min(42vw, 480px);
+  height: min(42vw, 480px);
+  background: radial-gradient(
+    circle,
+    rgba(182, 198, 248, 0.28) 0%,
+    rgba(176, 224, 255, 0.12) 55%,
+    transparent 75%
+  );
+  animation: homeOrbDriftRight 22s ease-in-out infinite;
+}
+
+.home-motes-canvas {
+  position: absolute;
+  inset: 0;
   width: 100%;
+  height: 100%;
+}
+
+.VPHome {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  padding-bottom: 0 !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
 }
 
 .VPHomeHero {
-  padding-top: 0;
-  padding-bottom: 0;
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  padding: 0 24px !important;
+  margin-top: 0 !important;
 }
 
 .VPHomeHero .container {
-  min-height: calc(100vh - var(--vp-nav-height) - 2rem);
+  min-height: auto;
   display: flex;
   align-items: center;
   justify-content: center;
 }
 
 .VPHomeHero .main {
-  width: min(920px, calc(100vw - 3rem));
-  min-height: min(420px, 62vh);
-  padding: 4.5rem 3rem;
+  width: min(820px, 100%);
+  max-width: none !important;
+  padding: 2rem 2rem 2.5rem;
   display: flex;
   flex-direction: column;
   justify-content: center;
   align-items: center;
   text-align: center;
-  border-radius: 34px;
-  background: rgba(255, 255, 255, 0.42);
-  border: 1px solid rgba(118, 178, 245, 0.18);
-  backdrop-filter: blur(24px);
-  box-shadow: 0 24px 80px rgba(92, 146, 214, 0.16);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
 }
 
+.VPHomeHero .heading {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* Refined monogram eyebrow pill */
 .VPHomeHero .name {
+  display: inline-flex !important;
+  align-items: center;
   justify-content: center;
-  letter-spacing: -0.03em;
-  margin: 0 auto 0.4rem;
+  gap: 0.5rem;
+  padding: 0.34rem 1rem;
+  margin: 0 auto 1.5rem !important;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.8);
+  border: 1px solid rgba(148, 179, 214, 0.34);
+  box-shadow:
+    0 2px 10px rgba(15, 35, 66, 0.04),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  font-family: var(--vp-font-family-mono);
+  font-size: 0.76rem !important;
+  font-weight: 600 !important;
+  line-height: 1.4 !important;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: #2f527a !important;
+  -webkit-text-fill-color: #2f527a !important;
+  background-clip: border-box !important;
+  -webkit-background-clip: border-box !important;
+  animation: homeRiseIn 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.04s both;
 }
 
+.VPHomeHero .name::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #2c71ea;
+  animation: homeDotPulse 3.2s ease-in-out infinite;
+}
+
+/* Monumental high-craft editorial title with subtle living sheen */
 .VPHomeHero .text {
-  max-width: none;
-  letter-spacing: -0.05em;
-  margin: 0 auto 1rem;
+  max-width: none !important;
+  margin: 0 auto 1.15rem !important;
+  font-size: clamp(2.55rem, 5.4vw, 4rem) !important;
+  line-height: 1.16 !important;
+  font-weight: 700 !important;
+  letter-spacing: -0.035em;
+  background: linear-gradient(
+    110deg,
+    #0b1b2e 0%,
+    #1b3b62 36%,
+    #3b69a4 50%,
+    #1b3b62 64%,
+    #0b1b2e 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation:
+    homeRiseIn 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.14s both,
+    homeTitleSheen 10s ease-in-out 1.2s infinite;
 }
 
 .VPHomeHero .tagline {
-  max-width: 26rem;
-  margin-left: auto;
-  margin-right: auto;
-  margin-bottom: 2rem;
-  color: #587293;
+  max-width: 30rem !important;
+  margin: 0 auto 2.5rem !important;
+  font-size: 1.06rem !important;
+  line-height: 1.8 !important;
+  font-weight: 400;
+  letter-spacing: 0.05em;
+  color: #556c86 !important;
+  animation: homeRiseIn 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.26s both;
 }
 
 .VPHomeHero .actions {
   justify-content: center;
-  margin: 0;
+  gap: 0.85rem;
+  margin: 0 !important;
+  padding-top: 0 !important;
+  animation: homeRiseIn 0.8s cubic-bezier(0.22, 1, 0.36, 1) 0.38s both;
 }
 
-.VPButton.medium {
-  min-width: 9.5rem;
+/* Luxury obsidian-ink primary button with specular sweep */
+.VPContent.is-home .VPButton.medium {
+  position: relative;
+  overflow: hidden;
+  min-width: 10.8rem;
+  height: 46px;
+  line-height: 44px;
+  padding: 0 1.9rem;
   border-radius: 999px;
-  box-shadow: 0 14px 40px rgba(74, 143, 255, 0.22);
+  font-size: 0.94rem;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  transition:
+    transform 0.22s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.22s ease,
+    background-color 0.22s ease;
 }
 
+.VPContent.is-home .VPButton.brand {
+  color: #f8fbff !important;
+  background: linear-gradient(180deg, #1b2f47 0%, #0f1d2e 100%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.1) !important;
+  box-shadow:
+    0 10px 26px rgba(15, 29, 46, 0.18),
+    0 2px 6px rgba(15, 29, 46, 0.1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.VPContent.is-home .VPButton.brand::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -120%;
+  width: 70%;
+  height: 100%;
+  background: linear-gradient(
+    110deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.22) 50%,
+    transparent 100%
+  );
+  transform: skewX(-18deg);
+  transition: left 0.65s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.VPContent.is-home .VPButton.brand:hover {
+  color: #ffffff !important;
+  background: linear-gradient(180deg, #243e5e 0%, #14263c 100%) !important;
+  transform: translateY(-2px);
+  box-shadow:
+    0 16px 34px rgba(15, 29, 46, 0.24),
+    0 4px 12px rgba(44, 113, 234, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26);
+}
+
+.VPContent.is-home .VPButton.brand:hover::after {
+  left: 150%;
+}
+
+/* Dark mode support for luxury homepage */
+.dark .VPContent.is-home {
+  background:
+    radial-gradient(ellipse 68% 52% at 50% 18%, rgba(56, 114, 206, 0.18) 0%, transparent 72%),
+    linear-gradient(180deg, #0b111b 0%, #0f1724 100%);
+}
+
+.dark .VPContent.is-home::before {
+  background-image:
+    linear-gradient(to right, rgba(148, 184, 232, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 184, 232, 0.06) 1px, transparent 1px);
+}
+
+.dark .VPContent.is-home::after {
+  background: radial-gradient(
+    ellipse at center,
+    rgba(56, 114, 206, 0.14) 0%,
+    transparent 70%
+  );
+}
+
+.dark .home-orb-left {
+  background: radial-gradient(
+    circle,
+    rgba(59, 130, 246, 0.22) 0%,
+    rgba(59, 130, 246, 0.06) 55%,
+    transparent 75%
+  );
+}
+
+.dark .home-orb-right {
+  background: radial-gradient(
+    circle,
+    rgba(99, 102, 241, 0.18) 0%,
+    rgba(56, 189, 248, 0.06) 55%,
+    transparent 75%
+  );
+}
+
+.dark .VPHomeHero .name {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: rgba(148, 184, 232, 0.18);
+  color: #b8d0ec !important;
+  -webkit-text-fill-color: #b8d0ec !important;
+  box-shadow: none;
+}
+
+.dark .VPHomeHero .text {
+  background: linear-gradient(
+    110deg,
+    #e2eefb 0%,
+    #ffffff 45%,
+    #9cc4f5 55%,
+    #e2eefb 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.dark .VPHomeHero .tagline {
+  color: #8ea5c2 !important;
+}
+
+.dark .VPContent.is-home .VPButton.brand {
+  color: #0b1524 !important;
+  background: linear-gradient(180deg, #f8fbff 0%, #dde8f6 100%) !important;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+}
+
+.dark .VPContent.is-home .VPButton.brand:hover {
+  background: #ffffff !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-orb,
+  .VPHomeHero .name,
+  .VPHomeHero .name::before,
+  .VPHomeHero .text,
+  .VPHomeHero .tagline,
+  .VPHomeHero .actions {
+    animation: none !important;
+  }
+}
+
+/* Default brand buttons outside homepage */
 .VPButton.brand {
   color: #ffffff !important;
   background: linear-gradient(135deg, #5aa4ff, #2c71ea) !important;
@@ -513,16 +866,11 @@ body {
     height: auto;
     min-height: calc(100vh - var(--vp-nav-height));
     overflow: visible;
-  }
-
-  .VPHomeHero .container {
-    min-height: calc(100vh - var(--vp-nav-height) - 1rem);
+    padding: 2rem 0 3rem;
   }
 
   .VPHomeHero .main {
-    width: calc(100vw - 1.5rem);
-    min-height: min(380px, 58vh);
-    padding: 3rem 1.5rem;
+    padding: 1.5rem 0.5rem 1.25rem;
   }
 
   .notes-topic-grid {

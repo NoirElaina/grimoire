@@ -10,4 +10,3 @@ hero:
       text: 进入笔记
       link: /notes/
 ---
-

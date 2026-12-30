@@ -6,6 +6,8 @@ import NoteTree from './components/NoteTree.vue'
 import NoteFlow from './components/NoteFlow.vue'
 import DocWidthToggle from './components/DocWidthToggle.vue'
 import SidebarEnhancer from './components/SidebarEnhancer.vue'
+import HomeBackdrop from './components/HomeBackdrop.vue'
+import Live2DElaina from './components/Live2DElaina.vue'
 import './style.css'
 
 export default {
@@ -13,7 +15,9 @@ export default {
   Layout: () => {
     return h(DefaultTheme.Layout, null, {
       'nav-bar-content-after': () => h(DocWidthToggle),
-      'sidebar-nav-before': () => h(SidebarEnhancer)
+      'sidebar-nav-before': () => h(SidebarEnhancer),
+      'home-hero-before': () => h(HomeBackdrop),
+      'layout-bottom': () => h(Live2DElaina)
     })
   },
   enhanceApp({ app }) {
