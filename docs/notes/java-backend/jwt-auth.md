@@ -5,237 +5,56 @@ sidebarTitle: JWT 鉴权
 
 # JWT 鉴权设计笔记
 
-> JWT 不是“登录后发个字符串”这么简单，重点是签发、校验、续期、吊销、权限变更。
+在前后端分离和微服务架构里，JWT（JSON Web Token）几乎成了无状态认证的默认选项，但线上出安全漏洞最频繁的也恰恰是 JWT——要么把敏感数据明文塞进 Payload，要么签一个 30 天的长期 Token 导致退出和封号根本管不住，要么没固定校验算法直接被 `alg: none` 或算法混淆攻破。把结构、双 Token 生命周期、Spring Security 接入和验签红线一次理清，才算真正把 JWT 用稳。
 
-## JWT 长什么样
+## 结构本质：编码不是加密，验签才是核心
 
-一个 JWT 是三段用 `.` 连接的字符串：`header.payload.signature`。
+一个标准 JWT 由英文句点 `.` 拼接三段字符串构成：`header.payload.signature`：
 
-```text
-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9   header
-.eyJzdWIiOiIxMDAwMSIsImV4cCI6MTcxNzIwMDkwMH0   payload
-.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c   signature
-```
+<NoteTree :nodes="[
+  {
+    name: 'JWT 三段式结构（header.payload.signature）',
+    tag: 'Base64URL + 签名',
+    note: '前两段仅是 Base64URL 编码，任何人都能直接解码查看明文；签名只防篡改，不防窥探',
+    children: [
+      { name: 'Header（头部）', tag: 'alg / typ', note: '声明签名算法与令牌类型，例如 {&quot;alg&quot;:&quot;HS256&quot;,&quot;typ&quot;:&quot;JWT&quot;}' },
+      { name: 'Payload（载荷 / Claims）', tag: '标准 + 业务声明', note: '存放 sub、iss、aud、exp、jti、tenantId、rolesVersion 等轻量身份元数据' },
+      { name: 'Signature（签名）', tag: '防篡改校验', note: '对 base64Url(header) + &quot;.&quot; + base64Url(payload) 使用密钥签名，内容改动哪怕 1 bit 验签即失败' }
+    ]
+  }
+]" />
 
-- **header**：声明签名算法，如 `{"alg":"HS256","typ":"JWT"}`。
-- **payload**：放 claims（`sub`、`exp` 等业务和标准字段）。
-- **signature**：对前两段做签名，`HMACSHA256(base64Url(header) + "." + base64Url(payload), secret)`。
+因为 Payload 完全公开透明，**绝对不要放密码、手机号、身份证号、银行卡号**，也不要把庞大的权限列表或频繁变化的用户资料全塞进去——否则一方面增大每个 HTTP 请求头体积，另一方面权限变更后旧 Token 里带的还是过期权限。
 
-关键认知：**header 和 payload 只是 Base64URL 编码，不是加密**，任何人都能解码看到内容。签名只保证“没被篡改”，不保证“看不见”。所以：
+推荐的 Claims 集合精简且带全防线：
 
-- 不要往 payload 放敏感信息（密码、身份证、银行卡）。
-- 服务端校验的核心是验签——内容被改了，签名就对不上。
-
-## 登录链路
-
-```text
-1. POST /auth/login
-2. 校验用户名和密码
-3. 查询用户状态、角色、权限版本
-4. 生成 access token，短有效期
-5. 生成 refresh token，长有效期，落库或落 Redis
-6. 返回 token pair
-```
-
-返回示例：
-
-```json
-{
-  "accessToken": "eyJhbGciOi...",
-  "accessTokenExpiresIn": 900,
-  "refreshToken": "f7c3d6...",
-  "refreshTokenExpiresIn": 1209600,
-  "tokenType": "Bearer"
-}
-```
-
-建议有效期：
-
-- `accessToken`：10～30 分钟。
-- `refreshToken`：7～30 天。
-- 管理后台比普通用户更短。
-- 高风险操作可以要求重新登录或二次验证。
-
-## 请求鉴权链路
-
-```text
-1. 前端带 Authorization: Bearer <accessToken>
-2. 过滤器提取 token
-3. 校验签名、过期时间、issuer、audience、tokenType
-4. 读取 userId、tenantId、rolesVersion、jti
-5. 必要时查用户状态 / token 版本 / 黑名单
-6. 构造 Authentication
-7. 放入 SecurityContextHolder
-8. 进入 Controller
-```
-
-失败时：
-
-- token 缺失：走匿名或返回 `401`。
-- token 过期：返回 `401 TOKEN_EXPIRED`。
-- token 签名错误：返回 `401 TOKEN_INVALID`。
-- 权限不足：返回 `403 FORBIDDEN`。
-
-## claims 放什么
-
-推荐：
-
-```json
-{
-  "iss": "mall-auth",
-  "aud": "mall-api",
-  "sub": "10001",
-  "typ": "access",
-  "jti": "01HX...",
-  "tenantId": "t_001",
-  "rolesVersion": 3,
-  "iat": 1717200000,
-  "exp": 1717200900
-}
-```
-
-字段含义：
-
-| 字段 | 用法 |
+| 字段 | 含义与防线作用 |
 | --- | --- |
-| `iss` | 签发方，防止拿别的系统 token 混用 |
-| `aud` | 接收方，防止 token 被别的服务误收 |
-| `sub` | 用户 ID |
-| `typ` | `access` 或 `refresh` |
-| `jti` | token 唯一 ID，做黑名单或审计 |
-| `tenantId` | 租户隔离 |
-| `rolesVersion` | 权限版本，用于权限变更后失效旧 token |
-| `iat` | 签发时间 |
-| `exp` | 过期时间 |
+| `iss` | 签发方（如 `mall-auth`），防止拿其他系统的 Token 混用 |
+| `aud` | 目标受众（如 `mall-api`），防止 Token 被错误服务误收 |
+| `sub` | 主体标识，通常放用户唯一 ID |
+| `typ` | 令牌用途标识（`access` 或 `refresh`），防止把 Refresh Token 当 Access Token 直接调业务接口 |
+| `jti` | Token 全局唯一 ID，用于高安全场景下的单令牌黑名单吊销与安全审计 |
+| `tenantId` | 租户标识，支撑多租户数据隔离 |
+| `rolesVersion` | 权限/令牌版本号，改密码、禁用账号或调整角色时递增，使旧 Token 立即失效 |
+| `iat` / `exp` | 签发时间与硬过期时间戳 |
 
-不要放：
+## 双 Token 分工、轮换刷新与主动吊销
 
-- 密码。
-- 手机号、身份证、银行卡。
-- 超大的权限列表。
-- 用户完整资料。
-- 会频繁变化的数据。
+为了兼顾无状态验签的高性能和服务端随时踢人下线的可控性，生产系统应当采用 **短 `Access Token` + 长 `Refresh Token`** 组合：
 
-JWT payload 只是 Base64URL 编码，不是加密。
+- **`Access Token`（10~30 分钟，管理后台更短）**：每次调接口放在 `Authorization: Bearer <token>` 请求头中，通常不落库，靠验签和短有效期控制风险；高风险操作可额外要求二次验证。
+- **`Refresh Token`（7~30 天）**：只在刷新接口使用，**必须服务端可控**（存数据库或 Redis），并且**数据库里只存加盐哈希值** `sha256(raw_refresh_token + server_salt)`，防止拖库后明文泄露。表结构通常包含 `user_id`、`token_hash`（唯一索引）、`device_id`、`expires_at`、`revoked_at` 和 `created_at`。
 
-## access token 和 refresh token 分工
+刷新链路 `POST /auth/refresh` 应当执行**刷新令牌轮换（Rotation）**：校验旧 Refresh Token 有效且用户正常 -> 事务内吊销旧 Refresh Token -> 签发全新一对 Access Token 和 Refresh Token 返回。如果一个已被吊销的旧 Refresh Token 再次被拿来刷新，说明令牌极大概率已经泄露，风控策略应当直接吊销该设备甚至该用户的全部 Refresh Token 强制重登。
 
-### access token
+退出登录绝不只是让前端清掉本地存储：标准动作是前端删令牌 + 服务端吊销 `Refresh Token`；对安全等级极高的金融/后台系统，再把当前 `Access Token` 的 `jti` 写入 Redis 黑名单（Key `jwt:blacklist:{jti}`，TTL 设为该令牌剩余有效期秒数），而遇到改密码、封禁账号或角色变更时直接递增 `rolesVersion`，让该用户所有存量 Access Token 即刻失效。
 
-特点：
+在前端存储位置上，前后端分离项目可以把 `Access Token` 放在内存（或留意 `localStorage` 的 XSS 风险），将 `Refresh Token` 放在 `HttpOnly` + `Secure` + 合理 `SameSite` 的 Cookie 里（注意同步开启 CSRF 防护），App 与小程序则交由操作系统安全存储，严禁在客户端、网关或业务日志中打印明文 Token（必须脱敏为 `Authorization: Bearer eyJ...<masked>`）。
 
-- 每次访问接口携带。
-- 有效期短。
-- 可以不落库。
-- 主要用于鉴权和解析用户身份。
+## Spring Security 6 接入：`SecurityFilterChain` 与 `JwtAuthenticationFilter`
 
-适合放：
-
-- `userId`。
-- `tenantId`。
-- `rolesVersion`。
-- 少量角色标识。
-
-### refresh token
-
-特点：
-
-- 只在刷新 token 时使用。
-- 有效期长。
-- 必须服务端可控。
-- 建议落库或 Redis。
-
-建议只存 hash：
-
-```text
-refresh_token_hash = sha256(raw_refresh_token + server_salt)
-```
-
-表结构示例：
-
-```sql
-create table auth_refresh_token (
-    id bigint primary key,
-    user_id bigint not null,
-    token_hash varchar(128) not null,
-    device_id varchar(64),
-    expires_at datetime not null,
-    revoked_at datetime null,
-    created_at datetime not null,
-    unique key uk_token_hash(token_hash),
-    key idx_user_id(user_id)
-);
-```
-
-## 刷新链路
-
-```text
-1. POST /auth/refresh
-2. 校验 refresh token 是否存在
-3. 校验是否过期、是否吊销、用户是否可用
-4. 吊销旧 refresh token
-5. 生成新的 access token
-6. 生成新的 refresh token
-7. 返回新的 token pair
-```
-
-推荐 refresh token 轮换：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public TokenPair refresh(String rawRefreshToken) {
-    RefreshToken token = refreshTokenRepository.getValid(rawRefreshToken);
-    User user = userRepository.getActiveUser(token.userId());
-
-    refreshTokenRepository.revoke(token.id());
-
-    String accessToken = jwtTokenService.createAccessToken(user);
-    String refreshToken = refreshTokenService.createAndSave(user.id(), token.deviceId());
-
-    return new TokenPair(accessToken, refreshToken);
-}
-```
-
-如果旧 refresh token 被重复使用，可能是泄漏，建议吊销该设备所有 refresh token。
-
-## 退出登录
-
-退出不是只让前端删 token。
-
-标准动作：
-
-```text
-1. 删除前端本地 token
-2. 服务端吊销 refresh token
-3. access token 剩余时间很短，可以自然过期
-4. 高安全场景，把 access token 的 jti 加入黑名单直到 exp
-```
-
-黑名单 key：
-
-```text
-jwt:blacklist:{jti} -> 1
-ttl = access token 剩余秒数
-```
-
-如果用户改密码、账号禁用、角色变化：
-
-- 提升 `rolesVersion` / `tokenVersion`。
-- 鉴权时比较 token 里的版本和用户当前版本。
-- 不一致直接 `401`。
-
-## Spring Security 配置
-
-依赖：
-
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-security</artifactId>
-</dependency>
-```
-
-过滤器配置：
+引入 `spring-boot-starter-security` 后，面向无状态 API 的配置核心是关闭服务端 Session（`SessionCreationPolicy.STATELESS`），并将自定义 JWT 过滤器插在 `UsernamePasswordAuthenticationFilter` 之前：
 
 ```java
 @Configuration
@@ -244,14 +63,13 @@ public class SecurityConfig {
 
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http,
-                                                   JwtAuthenticationFilter jwtAuthenticationFilter)
-            throws Exception {
+                                                   JwtAuthenticationFilter jwtAuthenticationFilter) throws Exception {
         return http
+            // 纯 Bearer Token 鉴权可关闭 CSRF；若依赖浏览器 Cookie 携带凭证则切勿关闭
             .csrf(AbstractHttpConfigurer::disable)
             .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(auth -> auth
-                .requestMatchers("/auth/login", "/auth/refresh").permitAll()
-                .requestMatchers("/actuator/health").permitAll()
+                .requestMatchers("/auth/login", "/auth/refresh", "/actuator/health").permitAll()
                 .anyRequest().authenticated()
             )
             .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class)
@@ -260,13 +78,7 @@ public class SecurityConfig {
 }
 ```
 
-注意：
-
-- 前后端分离 API 一般用无状态 session：`STATELESS`。
-- 只把登录、刷新、健康检查放开。
-- 如果是浏览器 Cookie 鉴权，不要随便关 CSRF。
-
-## JWT 过滤器
+过滤器继承 `OncePerRequestFilter` 保证单次请求（即使内部 forward）只执行一次鉴权，且严守职责边界——**只提取、验签、构造 `Authentication` 写入 `SecurityContextHolder`，绝不在过滤器里做刷新 Token、查复杂权限树或写业务流水**：
 
 ```java
 @Component
@@ -281,10 +93,10 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     @Override
     protected void doFilterInternal(HttpServletRequest request,
                                     HttpServletResponse response,
-                                    FilterChain filterChain)
-            throws ServletException, IOException {
+                                    FilterChain filterChain) throws ServletException, IOException {
         String token = resolveBearerToken(request);
         if (!StringUtils.hasText(token)) {
+            // 未携带 Token 时放行给后续 Security 匿名/鉴权链路统一判定 401
             filterChain.doFilter(request, response);
             return;
         }
@@ -292,305 +104,48 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         try {
             LoginUser loginUser = jwtTokenService.parseAccessToken(token);
             UsernamePasswordAuthenticationToken authentication =
-                new UsernamePasswordAuthenticationToken(
-                    loginUser,
-                    null,
-                    loginUser.authorities()
-                );
+                new UsernamePasswordAuthenticationToken(loginUser, null, loginUser.authorities());
             authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
             SecurityContextHolder.getContext().setAuthentication(authentication);
             filterChain.doFilter(request, response);
-        } catch (JwtAuthException exception) {
+        } catch (JwtAuthException ex) {
             SecurityContextHolder.clearContext();
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            response.setCharacterEncoding(StandardCharsets.UTF_8.name());
             response.getWriter().write("{\"code\":\"TOKEN_INVALID\",\"message\":\"登录已失效\"}");
         }
     }
-
-    private String resolveBearerToken(HttpServletRequest request) {
-        String authorization = request.getHeader(HttpHeaders.AUTHORIZATION);
-        if (!StringUtils.hasText(authorization) || !authorization.startsWith("Bearer ")) {
-            return null;
-        }
-        return authorization.substring(7);
-    }
 }
 ```
 
-过滤器只做鉴权，不做业务：
+在 `JwtTokenService.parseAccessToken` 内部，除了验签与 `exp`，必须按顺序核验 `iss`、`aud`、`typ == "access"`、`jti` 是否命中黑名单，以及用户是否启用、当前 `rolesVersion` 是否一致。为了避免每次请求都回查 MySQL 抵消 JWT 性能优势，通常把用户启用状态与 `rolesVersion` 缓存在 Redis 里，并将状态变更时的缓存刷新纳入业务流程。
 
-- 不创建用户。
-- 不刷新 token。
-- 不查复杂权限树。
-- 不写业务日志流水。
+拿到 `LoginUser` 后，接口级权限通过 `@PreAuthorize("hasAuthority('user:create')")` 拦截（权限不足返回 `403 FORBIDDEN`），但**数据级越权校验仍必须在 Service 层显式执行**（例如校验 `Objects.equals(order.getTenantId(), loginUser.tenantId())`），方法权限只回答“能不能进这个接口”，不自动回答“能不能操作这条记录”。
 
-## JwtTokenService 分层
+如果架构是“独立认证中心统一签发 JWT + 众多业务微服务只负责验签”，优先直接引入 `spring-boot-starter-oauth2-resource-server`，用 `.oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))` 配合 `JwtDecoder` 和 `JwtAuthenticationConverter` 即可，无需每个服务重复手写 `JwtAuthenticationFilter`。
 
-接口：
+## 签名算法选型与致命验签漏洞防范
 
-```java
-public interface JwtTokenService {
+对称签名 **HS256** 签发与校验共用一把密钥，适合单体或极少量内部服务；一旦微服务数量变多，把同一把对称密钥分发给几十个下游服务，任何一台机器泄密都能伪造全站 Token。微服务和多系统共享登录态应首选非对称签名 **RS256**（或 EdDSA）：认证中心独占私钥签发，业务服务只拿公钥（最好通过 JWKS 端点定期拉取以支持密钥平滑轮换）验签。无论哪种算法，密钥都必须通过配置中心、KMS 或环境变量注入，严禁提交进 Git。
 
-    String createAccessToken(User user);
+::: danger 验签时必须由服务端写死预期算法
+JWT 头部的 `header.alg` 字段是客户端传上来的不可信输入，如果验签库轻信它来选择算法，会直接暴露两类高危漏洞：
+1. **`alg: none` 攻击**：攻击者篡改 Payload 后把 `alg` 改成 `none` 并删掉签名段，宽松的解析器会跳过验签直接放行。
+2. **算法混淆攻击（RS256 -> HS256）**：服务端本用 RS256，公钥本就是公开的；攻击者把 `alg` 改为 `HS256`，拿服务端公开的**公钥字符串当 HMAC 对称密钥**签出新 Token，若服务端跟着 `alg` 切到 HS256 验签，伪造令牌就会顺利通过！
+:::
 
-    LoginUser parseAccessToken(String token);
-}
-```
-
-解析时至少校验：
-
-```text
-签名
-exp
-iss
-aud
-typ == access
-jti 是否黑名单
-user 是否存在且启用
-rolesVersion 是否一致
-```
-
-伪代码：
+因此服务端解析代码必须硬编码锁定允许的签名算法，拒绝其他一切算法（包括 `none`）：
 
 ```java
-public LoginUser parseAccessToken(String token) {
-    JwtClaims claims = jwtSigner.verify(token);
-
-    if (!"access".equals(claims.tokenType())) {
-        throw new JwtAuthException("token type invalid");
-    }
-
-    if (blacklistService.contains(claims.jti())) {
-        throw new JwtAuthException("token revoked");
-    }
-
-    User user = userRepository.getActiveUser(claims.userId());
-    if (!Objects.equals(user.rolesVersion(), claims.rolesVersion())) {
-        throw new JwtAuthException("permission changed");
-    }
-
-    return LoginUser.from(user, claims);
-}
-```
-
-如果每次都查 DB，JWT 的性能收益会降低；可以折中：
-
-- 用户状态 / 权限版本放 Redis。
-- 黑名单只存剩余有效期。
-- access token 有效期缩短，减少强校验频率。
-
-## 权限怎么接
-
-`LoginUser`：
-
-```java
-public record LoginUser(
-    Long userId,
-    String tenantId,
-    List<String> permissions
-) {
-
-    public Collection<? extends GrantedAuthority> authorities() {
-        return permissions.stream()
-            .map(SimpleGrantedAuthority::new)
-            .toList();
-    }
-}
-```
-
-接口权限：
-
-```java
-@PreAuthorize("hasAuthority('user:create')")
-@PostMapping("/users")
-public ApiResult<Long> create(@Valid @RequestBody CreateUserRequest request) {
-    return ApiResult.ok(userService.createUser(request.toCommand()));
-}
-```
-
-数据权限仍然要在 Service 校验：
-
-```java
-if (!Objects.equals(order.getTenantId(), loginUser.tenantId())) {
-    throw new BizException(ErrorCode.COMMON_FORBIDDEN);
-}
-```
-
-方法权限只解决“能不能进这个接口”，不自动解决“能不能操作这条数据”。
-
-## token 放哪里
-
-### 前后端分离
-
-常见：
-
-```text
-Authorization: Bearer <accessToken>
-```
-
-refresh token 更推荐：
-
-- HttpOnly Cookie。
-- Secure。
-- SameSite 合理配置。
-- 或移动端安全存储。
-
-如果 access token 存 `localStorage`，要意识到 XSS 风险。
-
-### 浏览器后台系统
-
-可以考虑：
-
-- access token 放内存。
-- refresh token 放 HttpOnly Cookie。
-- 刷新页面后用 refresh token 换 access token。
-- 配合 CSRF 防护。
-
-### App / 小程序
-
-放系统安全存储，不要明文日志打印。
-
-## 签名算法
-
-### HS256
-
-对称密钥：
-
-- 签发和校验用同一个密钥。
-- 单体项目简单。
-- 多服务共享密钥时泄漏风险更高。
-
-适合：
-
-- 单应用。
-- 内部系统。
-- 服务数量少。
-
-### RS256
-
-非对称密钥：
-
-- 私钥签发。
-- 公钥校验。
-- 多个资源服务只需要公钥。
-
-适合：
-
-- 微服务。
-- 认证中心独立。
-- 多系统共享登录态。
-
-生产建议：
-
-- 密钥从配置中心 / KMS / 环境变量加载。
-- 支持密钥轮换。
-- 不把密钥提交到 Git。
-
-### 一定要固定校验算法
-
-JWT 的 `header.alg` 是 token 自己带的，**绝不能信它来决定怎么验签**，否则有两类经典攻击：
-
-- **`alg: none` 攻击**：攻击者把 alg 改成 `none`、去掉签名，如果库默认接受 none，就等于不验签直接放行。
-- **算法混淆（RS256 → HS256）**：服务端用 RS256，公钥是公开的。攻击者把 alg 改成 HS256，用你的**公钥当对称密钥**去签名。如果服务端按 token 里的 alg 选验签方式，就会用公钥去做 HMAC 校验，攻击成功。
-
-所以校验时必须在服务端**写死预期算法**，不接受 token 指定的算法：
-
-```java
-// 只接受 HS256，拒绝其它（包括 none）
-Jwts.parser()
+// 服务端显式锁定只接受 HS256（RS256 同理锁定为 Jwts.SIG.RS256）
+Jws<Claims> jws = Jwts.parser()
     .verifyWith(secretKey)
-    .sig().add(Jwts.SIG.HS256).and()   // 固定算法
+    .requireIssuer("mall-auth")
+    .requireAudience("mall-api")
+    .sig().add(Jwts.SIG.HS256).and()
     .build()
     .parseSignedClaims(token);
 ```
 
-## 什么时候用内置 Resource Server
-
-如果系统是“认证中心签发 JWT，业务服务只校验 Bearer Token”，优先考虑 Spring Security OAuth2 Resource Server：
-
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
-</dependency>
-```
-
-配置：
-
-```java
-@Bean
-SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
-    return http
-        .authorizeHttpRequests(auth -> auth
-            .requestMatchers("/actuator/health").permitAll()
-            .anyRequest().authenticated()
-        )
-        .oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))
-        .build();
-}
-```
-
-这时一般不自己写 `JwtAuthenticationFilter`，而是配置 `JwtDecoder`、`JwtAuthenticationConverter`。
-
-## 常见坑
-
-### access token 有效期太长
-
-一旦泄漏，很久都有效。后台系统尤其不要搞几天有效期。
-
-### 只校验签名
-
-还要校验：
-
-- `exp`。
-- `iss`。
-- `aud`。
-- `typ`。
-- `jti`。
-- 用户状态。
-- 权限版本。
-
-### 权限列表塞太大
-
-权限变更后旧 token 不会自动变，token 也会变大。更稳的是放 `rolesVersion`，权限从缓存读取。
-
-### 退出只删前端 token
-
-refresh token 必须服务端吊销；access token 需要看安全等级决定是否黑名单。
-
-### refresh token 不轮换
-
-长期不变的 refresh token 泄漏后风险很高。刷新时建议旧的作废，新的继续用。
-
-### 在日志里打印 token
-
-请求日志、异常日志、网关日志都要脱敏：
-
-```text
-Authorization: Bearer eyJ...<masked>
-```
-
-### 按 token 里的 alg 验签
-
-`alg: none`、RS256→HS256 算法混淆都源于此。服务端必须固定预期算法，不能信 token 自带的 alg（见上文“一定要固定校验算法”）。
-
-## 检查清单
-
-- [ ] 知道 JWT 是 header.payload.signature 三段，payload 只是编码不是加密。
-- [ ] access token 有效期短。
-- [ ] refresh token 服务端可吊销。
-- [ ] refresh token 存 hash，不存明文。
-- [ ] claims 校验了 `iss`、`aud`、`typ`、`exp`。
-- [ ] 验签固定预期算法，不接受 token 自带的 alg（防 none / 算法混淆）。
-- [ ] 改密码、禁用账号、改角色能让旧 token 失效。
-- [ ] 过滤器成功时写入 `SecurityContext`，失败时清理上下文。
-- [ ] 登录、刷新、退出接口边界清楚。
-- [ ] token 没有打印到日志。
-- [ ] 密钥没有提交到 Git。
-- [ ] 数据权限在 Service 再校验一次。
-
-## 参考
-
-- [Spring Security Servlet Architecture](https://docs.enterprise.spring.io/spring-security/reference/6.2/servlet/architecture.html)
-- [Spring Security OAuth2 Resource Server](https://docs.spring.io/spring-security/reference/servlet/oauth2/resource-server/index.html)
+如果想看一套包含注册、防爆破登录、双 Token 刷新、拦截器鉴权和 `ThreadLocal` 清理的完整业务落地代码，可以继续阅读 [用户登录鉴权案例](./user-login-auth-case.md)。

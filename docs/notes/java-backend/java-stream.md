@@ -5,144 +5,39 @@ sidebarTitle: Java Stream
 
 # Java Stream 使用笔记
 
-Java Stream 适合处理“集合里的数据流转”：
+Java Stream 并不是为了消灭所有的 `for` 循环，它的核心价值是把“筛选、转换、分组、聚合”这类**纯内存集合的数据加工**表达得像流水线一样清晰。什么时候该用 Stream、什么时候该老老实实写普通循环，界限很明确：**纯内存数据加工用 Stream 赏心悦目；一旦掺杂了数据库写入、发 MQ、复杂事务边界或需要精细控制异常与重试，普通 `for` 循环反而更清楚、更安全。**
 
-```text
-List<T>
-  -> filter
-  -> map
-  -> sorted
-  -> collect
-```
+## 惰性求值模型：中间操作 vs 终端操作
 
-它不是为了替代所有 `for` 循环，而是让“筛选、转换、分组、聚合”这些集合操作更清楚。
+理解 Stream 性能与行为的第一步，是分清它的两类操作：
 
-## Stream 的执行模型
+<NoteFlow :steps="[
+  { title: '1. 创建源（Source）', desc: '通过集合的 stream() 获取流对象，此时尚未开始遍历任何元素' },
+  { title: '2. 中间操作（Intermediate）', desc: 'filter、map、flatMap、distinct、sorted 等只负责拼接流水线节点，全部惰性不执行' },
+  { title: '3. 终端操作（Terminal）', desc: '遇到 toList()、collect()、count()、anyMatch() 等终端操作时，才一次性触发整条流水线求值' }
+]" />
 
-Stream 操作分两类：
+这种惰性模型的好处是**算子融合与短路优化**：比如一万条订单里先 `filter` 再 `map` 再 `findFirst()`，底层并不会先把一万条全过滤完生成一个临时列表再全映射一遍，而是把一条元素送进整条流水线，只要第一条符合条件的订单命中，`findFirst()` 立刻短路停止遍历。同理，`anyMatch`、`allMatch`、`noneMatch` 也都具备短路特性。
 
-| 类型 | 示例 | 是否立刻执行 |
-| --- | --- | --- |
-| 中间操作 | `filter`、`map`、`sorted`、`distinct` | 不立刻执行 |
-| 终止操作 | `collect`、`toList`、`count`、`forEach` | 触发执行 |
+## 筛选与转换：`filter`、`map` 与 `flatMap`
 
-例如：
+**`filter`** 用于按条件留存元素。当条件有两三个时，拆成多个 `filter` 链式调用或直接抽成语义化的私有断言方法（如 `.filter(this::isValidPaidOrder)`），远比把一长串 `&&` 挤在一行里好读得多。
+
+**`map`** 做一对一转换，最常见的场景是 Entity 转 VO。把字段映射逻辑收拢到 VO 自身的静态工厂方法（配合 Java `record` 非常清爽），Service 层就只需要一句 `.map(OrderVO::from)`：
 
 ```java
-List<Long> ids = users.stream()
-        .filter(user -> user.getStatus() == UserStatus.ENABLED)
-        .map(User::getId)
-        .toList();
-```
-
-真正开始遍历集合的是最后的：
-
-```java
-toList()
-```
-
-前面的 `filter`、`map` 只是描述流水线。
-
-## `filter`：筛选
-
-只保留符合条件的数据：
-
-```java
-List<Order> paidOrders = orders.stream()
-        .filter(order -> order.getStatus() == OrderStatus.PAID)
-        .toList();
-```
-
-多个条件不要全挤在一行里：
-
-```java
-List<Order> validOrders = orders.stream()
-        .filter(order -> order.getStatus() == OrderStatus.PAID)
-        .filter(order -> order.getAmount().compareTo(BigDecimal.ZERO) > 0)
-        .filter(order -> order.getDeleted() == Boolean.FALSE)
-        .toList();
-```
-
-如果条件很复杂，抽成方法：
-
-```java
-List<Order> validOrders = orders.stream()
-        .filter(this::isValidPaidOrder)
-        .toList();
-```
-
-```java
-private boolean isValidPaidOrder(Order order) {
-    return order.getStatus() == OrderStatus.PAID
-            && order.getAmount().compareTo(BigDecimal.ZERO) > 0
-            && order.getDeleted() == Boolean.FALSE;
+public record OrderVO(Long id, String orderNo, String status, BigDecimal amount) {
+    public static OrderVO from(Order order) {
+        return new OrderVO(order.getId(), order.getOrderNo(), order.getStatus().name(), order.getAmount());
+    }
 }
-```
 
-## `map`：对象转换
-
-`map` 用来把一种对象转成另一种对象。
-
-例如 Entity 转 VO：
-
-```java
-List<OrderVO> orderVOList = orders.stream()
-        .map(order -> new OrderVO(
-                order.getId(),
-                order.getOrderNo(),
-                order.getStatus().name(),
-                order.getAmount()
-        ))
-        .toList();
-```
-
-如果转换逻辑重复出现，抽成静态工厂：
-
-```java
 List<OrderVO> orderVOList = orders.stream()
         .map(OrderVO::from)
         .toList();
 ```
 
-```java
-public record OrderVO(
-        Long id,
-        String orderNo,
-        String status,
-        BigDecimal amount
-) {
-    public static OrderVO from(Order order) {
-        return new OrderVO(
-                order.getId(),
-                order.getOrderNo(),
-                order.getStatus().name(),
-                order.getAmount()
-        );
-    }
-}
-```
-
-这样 Service 里就不会堆一坨字段映射。
-
-## `flatMap`：把多层集合摊平
-
-如果每个订单都有多个商品：
-
-```java
-public class Order {
-    private List<OrderItem> items;
-}
-```
-
-想拿到所有商品：
-
-```java
-List<OrderItem> allItems = orders.stream()
-        .flatMap(order -> order.getItems().stream())
-        .toList();
-```
-
-如果可能为 `null`，先兜底：
+**`flatMap`** 做一对多摊平。假设每个 `Order` 下都挂着一个 `List<OrderItem>`，如果用 `map(Order::getItems)` 得到的是嵌套的 `Stream<List<OrderItem>>`；换成 `flatMap` 就能把所有订单明细直接摊平为一条 `Stream<OrderItem>`。切记 Stream **不会自动帮你吞掉 `null`**，嵌套集合可能为 `null` 时务必先用 `Optional` 兜底：
 
 ```java
 List<OrderItem> allItems = orders.stream()
@@ -152,57 +47,27 @@ List<OrderItem> allItems = orders.stream()
         .toList();
 ```
 
-`map` 和 `flatMap` 的区别：
+## 后端高频套路：批量回填、分组、聚合与排序
 
-| 写法 | 结果 |
-| --- | --- |
-| `map(order -> order.getItems())` | `Stream<List<OrderItem>>` |
-| `flatMap(order -> order.getItems().stream())` | `Stream<OrderItem>` |
-
-## 提取 ID 列表
-
-后端最常见的 Stream 用法之一：
+后端写查询聚合接口时，最经典的一套组合拳就是**“提 ID -> 批量查 -> 转 Map -> 内存回填”**，彻底消灭在 Stream 里逐条查库导致的 N+1 问题：
 
 ```java
-List<Long> userIds = orders.stream()
-        .map(Order::getUserId)
-        .filter(Objects::nonNull)
-        .distinct()
-        .toList();
-```
-
-通常用于下一步批量查询：
-
-```java
-Map<Long, User> userMap = userRepository.findByIds(userIds).stream()
-        .collect(Collectors.toMap(User::getId, Function.identity()));
-```
-
-注意：能批量查就不要在 Stream 里逐条查数据库。
-
-错误示例：
-
-```java
-List<UserVO> users = orders.stream()
-        .map(order -> userRepository.findById(order.getUserId()))
-        .map(UserVO::from)
-        .toList();
-```
-
-这会变成 N 次数据库查询。
-
-更稳的写法：
-
-```java
+// 1. 提取去重后的非空 userId 列表
 List<Long> userIds = orders.stream()
         .map(Order::getUserId)
         .filter(Objects::nonNull)
         .distinct()
         .toList();
 
+// 2. 一次性批量查库并转成 Map（切忌在 map() 里逐条调用 findById）
 Map<Long, User> userMap = userRepository.findByIds(userIds).stream()
-        .collect(Collectors.toMap(User::getId, Function.identity()));
+        .collect(Collectors.toMap(
+                User::getId,
+                Function.identity(),
+                (oldVal, newVal) -> newVal // 显式指定重复 key 合并策略，防 IllegalStateException
+        ));
 
+// 3. 内存 O(1) 回填组装 VO
 List<UserVO> users = orders.stream()
         .map(order -> userMap.get(order.getUserId()))
         .filter(Objects::nonNull)
@@ -210,354 +75,18 @@ List<UserVO> users = orders.stream()
         .toList();
 ```
 
-## `toMap`：注意重复 key
-
-这个写法很容易炸：
-
-```java
-Map<Long, Order> orderMap = orders.stream()
-        .collect(Collectors.toMap(Order::getId, Function.identity()));
-```
-
-如果 `id` 重复，会抛异常。
-
-更安全的写法是显式指定合并规则：
-
-```java
-Map<Long, Order> orderMap = orders.stream()
-        .collect(Collectors.toMap(
-                Order::getId,
-                Function.identity(),
-                (oldValue, newValue) -> newValue
-        ));
-```
-
-如果你希望保留旧值：
-
-```java
-Map<Long, Order> orderMap = orders.stream()
-        .collect(Collectors.toMap(
-                Order::getId,
-                Function.identity(),
-                (oldValue, newValue) -> oldValue
-        ));
-```
-
-如果顺序重要，用 `LinkedHashMap`：
-
-```java
-Map<Long, Order> orderMap = orders.stream()
-        .collect(Collectors.toMap(
-                Order::getId,
-                Function.identity(),
-                (oldValue, newValue) -> oldValue,
-                LinkedHashMap::new
-        ));
-```
-
-## `groupingBy`：分组
-
-按订单状态分组：
-
-```java
-Map<OrderStatus, List<Order>> ordersByStatus = orders.stream()
-        .collect(Collectors.groupingBy(Order::getStatus));
-```
-
-按用户分组：
-
-```java
-Map<Long, List<Order>> ordersByUserId = orders.stream()
-        .collect(Collectors.groupingBy(Order::getUserId));
-```
-
-分组后统计数量：
-
-```java
-Map<OrderStatus, Long> countByStatus = orders.stream()
-        .collect(Collectors.groupingBy(
-                Order::getStatus,
-                Collectors.counting()
-        ));
-```
-
-分组后求金额：
-
-```java
-Map<OrderStatus, BigDecimal> amountByStatus = orders.stream()
-        .collect(Collectors.groupingBy(
-                Order::getStatus,
-                Collectors.mapping(
-                        Order::getAmount,
-                        Collectors.reducing(BigDecimal.ZERO, BigDecimal::add)
-                )
-        ));
-```
-
-如果分组逻辑开始变复杂，不要硬塞一条 Stream，可以拆成普通循环，代码会更清楚。
-
-## `reduce`：聚合
-
-求订单总金额：
-
-```java
-BigDecimal totalAmount = orders.stream()
-        .map(Order::getAmount)
-        .filter(Objects::nonNull)
-        .reduce(BigDecimal.ZERO, BigDecimal::add);
-```
-
-不要用 `double` 处理金额：
-
-```java
-double total = orders.stream()
-        .mapToDouble(order -> order.getAmount().doubleValue())
-        .sum();
-```
-
-金额用 `BigDecimal`，别让精度偷偷漏水。
-
-## `sorted`：排序
-
-按创建时间倒序：
-
-```java
-List<Order> sortedOrders = orders.stream()
-        .sorted(Comparator.comparing(Order::getCreatedAt).reversed())
-        .toList();
-```
-
-处理可能为 `null` 的字段：
-
-```java
-List<Order> sortedOrders = orders.stream()
-        .sorted(Comparator.comparing(
-                Order::getPaidAt,
-                Comparator.nullsLast(Comparator.naturalOrder())
-        ))
-        .toList();
-```
-
-注意：如果数据量很大，优先让数据库排序，而不是查出来后在 JVM 里排。
-
-## `anyMatch`、`allMatch`、`noneMatch`
-
-判断是否存在待支付订单：
-
-```java
-boolean hasPendingOrder = orders.stream()
-        .anyMatch(order -> order.getStatus() == OrderStatus.PENDING);
-```
-
-判断是否全部已支付：
-
-```java
-boolean allPaid = orders.stream()
-        .allMatch(order -> order.getStatus() == OrderStatus.PAID);
-```
-
-判断是否没有失败订单：
-
-```java
-boolean noFailedOrder = orders.stream()
-        .noneMatch(order -> order.getStatus() == OrderStatus.FAILED);
-```
-
-这三个方法会短路。
-也就是说，一旦结果确定，就不会继续遍历后面的元素。
-
-## `findFirst` 和 `findAny`
-
-取第一个符合条件的订单：
-
-```java
-Optional<Order> firstPaidOrder = orders.stream()
-        .filter(order -> order.getStatus() == OrderStatus.PAID)
-        .findFirst();
-```
-
-通常业务代码里优先用 `findFirst`，语义更稳定。
-`findAny` 更偏并行流场景，不保证一定拿到第一个。
-
-拿值时不要直接：
-
-```java
-Order order = firstPaidOrder.get();
-```
-
-更稳：
-
-```java
-Order order = firstPaidOrder.orElseThrow(() -> new BizException("订单不存在"));
-```
-
-## `peek` 不要写业务逻辑
-
-`peek` 适合临时调试：
-
-```java
-orders.stream()
-        .peek(order -> log.info("order id: {}", order.getId()))
-        .filter(order -> order.getStatus() == OrderStatus.PAID)
-        .toList();
-```
-
-不要这样写：
-
-```java
-orders.stream()
-        .peek(order -> order.setStatus(OrderStatus.PAID))
-        .toList();
-```
-
-`peek` 的语义是“看一眼”，不是业务修改。
-要改对象状态时，用普通循环往往更直接。
-
-## `forEach`：适合终止遍历，不适合复杂编排
-
-可以用于简单动作：
-
-```java
-orders.forEach(order -> log.info("order: {}", order.getOrderNo()));
-```
-
-但不要把复杂业务塞进去：
-
-```java
-orders.stream().forEach(order -> {
-    orderRepository.updateStatus(order.getId(), OrderStatus.PAID);
-    mqProducer.send(order);
-    remoteClient.notify(order);
-});
-```
-
-这种代码的问题是：
-
-- 事务边界不清楚
-- 异常处理不清楚
-- 重试和补偿不清楚
-- 可读性不如显式循环
-
-复杂业务用普通循环更稳：
-
-```java
-for (Order order : orders) {
-    payOrder(order);
-}
-```
-
-## `parallelStream` 不要随便用
-
-`parallelStream` 会把任务拆到公共线程池里执行。
-
-看起来很香：
-
-```java
-orders.parallelStream()
-        .map(this::buildOrderVO)
-        .toList();
-```
-
-但后端项目里要非常谨慎，尤其不要在里面做：
-
-- 数据库查询
-- HTTP 调用
-- MQ 发送
-- 依赖事务上下文的操作
-- 修改共享集合
-
-错误示例：
-
-```java
-orders.parallelStream()
-        .forEach(order -> orderRepository.updateStatus(order.getId(), OrderStatus.PAID));
-```
-
-问题：
-
-- 事务上下文不一定符合预期
-- 数据库连接池可能被打爆
-- 异常收集和定位更麻烦
-- 共享资源容易并发问题
-
-一般经验：
-
-```text
-CPU 纯计算、无副作用、数据量足够大 -> 可以评估 parallelStream
-IO 操作、事务、远程调用、共享状态 -> 不要随便用
-```
-
-## 空集合和 null
-
-优先让方法返回空集合，不要返回 `null`：
-
-```java
-public List<Order> listOrders(Long userId) {
-    return orderRepository.findByUserId(userId);
-}
-```
-
-如果上游可能返回 `null`，先兜底：
-
-```java
-List<OrderVO> orderVOList = Optional.ofNullable(orders)
-        .orElseGet(List::of)
-        .stream()
-        .map(OrderVO::from)
-        .toList();
-```
-
-集合里的字段也可能为 `null`：
-
-```java
-List<Long> userIds = orders.stream()
-        .map(Order::getUserId)
-        .filter(Objects::nonNull)
-        .distinct()
-        .toList();
-```
-
-Stream 不会自动帮你处理 null。
-
-## `toList()` 和 `Collectors.toList()`
-
-Java 16 之后可以直接：
-
-```java
-List<Long> ids = orders.stream()
-        .map(Order::getId)
-        .toList();
-```
-
-注意：`Stream.toList()` 返回的 List 不保证可变。
-
-如果后面还要 `add`：
-
-```java
-List<Long> ids = new ArrayList<>(orders.stream()
-        .map(Order::getId)
-        .toList());
-```
-
-如果项目还在 Java 8，使用：
-
-```java
-List<Long> ids = orders.stream()
-        .map(Order::getId)
-        .collect(Collectors.toList());
-```
-
-## 检查清单
-
-写 Stream 前先问：
-
-- 这段逻辑是不是纯集合加工？
-- 有没有数据库查询、HTTP、MQ 这类副作用？
-- 是否可能出现 null？
-- `toMap` 的 key 会不会重复？
-- 排序、分页能不能交给数据库？
-- Stream 链是不是太长？
-- 这段代码用普通循环会不会更清楚？
-- 有没有误用 `parallelStream`？
-
-如果答案开始含糊，别硬写 Stream。可读性比炫技重要。
+关于 **`Collectors.toMap`** 有两个实战必踩坑：一是默认两参数重载遇到重复 key 会直接抛 `IllegalStateException`，工程上养成习惯显式传入第三个合并参数（保留新值 `(a, b) -> b` 或保留旧值 `(a, b) -> a`）；二是如果要求保持流里的原始顺序，记得传入第四个容器工厂参数 `LinkedHashMap::new`。
+
+其他三个高频终端收集与聚合操作同样要注意细节：
+- **`Collectors.groupingBy` 分组与下游归约**：单参数 `groupingBy(Order::getStatus)` 按状态聚成 `Map<OrderStatus, List<Order>>`；配合第二个下游收集器可以一步统计数量（`Collectors.counting()`）或汇总金额（`Collectors.mapping(Order::getAmount, Collectors.reducing(BigDecimal.ZERO, BigDecimal::add))`）。但一旦嵌套超过两层，代码会迅速变得晦涩难懂，果断退回普通 `for` 循环。
+- **`reduce` 汇总金额**：金额计算一律用 `BigDecimal` 配合 `.filter(Objects::nonNull).reduce(BigDecimal.ZERO, BigDecimal::add)`，**绝对不要图省事用 `mapToDouble(...).sum()`**，二进制浮点精度丢失在财务和订单场景里是致命事故。
+- **`sorted` 与 `null` 安全**：倒序排创建时间用 `Comparator.comparing(Order::getCreatedAt).reversed()`；如果排序字段可能为 `null`（如未支付订单的 `paidAt`），必须用 `Comparator.nullsLast(Comparator.naturalOrder())` 包裹，否则直接抛 `NullPointerException`。另外，数据量大的分页排序优先下推给数据库索引完成，别把几万行全拉进 JVM 内存再排序。
+
+## 几个容易踩进坑里的 API 细节
+
+1. **`Stream.toList()` 与 `Collectors.toList()` 的可变性差异**：Java 16 起新增了简洁的 `.toList()`，但它返回的是**不可变 List**（底层 `Collections.unmodifiableList`），后续如果再调 `add()` 或 `sort()` 会直接抛 `UnsupportedOperationException`！需要二次修改时要么包一层 `new ArrayList<>(...)`，要么显式使用 `.collect(Collectors.toList())`（Java 8 项目也只能用后者）。
+2. **`findFirst()` vs `findAny()` 与 `Optional` 取值**：串行流里优先用 `findFirst()` 语义明确；拿到 `Optional<Order>` 后别直接盲调 `.get()`，改用 `.orElseThrow(() -> new BizException("订单不存在"))` 或 `.orElse(...)`。
+3. **`peek()` 只用于临时调试，严禁写业务逻辑**：`peek` 设计初衷是在流水线中间打印日志观察数据（而且某些短路或 `count()` 优化下 JVM 甚至可能跳过执行 `peek`），绝对不要在 `peek` 里调用 `order.setStatus(...)` 修改对象状态。
+4. **`forEach()` 不适合编排带副作用的复杂业务**：打印日志用 `orders.forEach(...)` 没问题，但把“更新订单状态 + 发 MQ + 调远程接口”全塞进 `forEach` Lambda 里，会让事务边界、受检异常处理、重试与补偿变得一团糟，直接写显式 `for (Order order : orders)` 清晰得多。
+5. **谨慎对待 `parallelStream()`**：`parallelStream()` 默认把任务提交到整个 JVM 共享的公共线程池 `ForkJoinPool.commonPool()`（默认线程数等于 `CPU 核数 - 1`）。它只适合**纯 CPU 计算、无共享状态、数据量足够大**的场景。在后端 Web 服务里，**严禁在 `parallelStream` 里执行数据库查询、HTTP 远程调用、发 MQ 或依赖 `ThreadLocal` 事务上下文的操作**——否则不仅会瞬间拖死全局公共线程池导致其他异步任务饥饿，还会丢失 Spring 事务上下文、打爆数据库连接池。
+6. **上游防 `null` 习惯**：自己写查询方法时优先返回空集合（`List.of()` / `Collections.emptyList()`）而不是 `null`；消费第三方或不确定来源的集合时，养成 `Optional.ofNullable(orders).orElseGet(List::of).stream()` 的防御习惯。

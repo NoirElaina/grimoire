@@ -5,120 +5,38 @@ sidebarTitle: MyBatis 核心地基
 
 # MyBatis 核心地基
 
-> MyBatis-Plus 是增强工具，MyBatis 才是地基。先知道 Mapper、XML、参数绑定、结果映射、SqlSession 怎么工作，后面写复杂 SQL 才不慌。
+很多项目一上来就引入 [MyBatis-Plus](/notes/java-backend/mybatis-plus)，用惯了 `selectById` 和 `LambdaQueryWrapper`，一旦遇到多表关联、复杂统计、条件更新或线上 SQL 报错就开始发懵。MyBatis-Plus 只是在 MyBatis 之上的无侵入增强工具，真正负责解析 SQL、绑定参数、执行 JDBC 和映射结果集的地基始终是 **MyBatis** 本身。
 
-## Mapper 和 XML 怎么对应
+## Mapper 接口与 XML 的绑定原理
 
-Mapper：
+在 MyBatis 中，我们只需要写一个 `@Mapper` 接口和对应的 XML 文件，并不需要手写任何实现类。运行期，MyBatis 会通过 JDK 动态代理为每个 Mapper 接口生成一个 **`MapperProxy`** 实例。当你调用 `productMapper.selectById(1001L)` 时，代理会把“接口全限定名 + 方法名”拼成一个唯一 Key，去核心配置对象 `Configuration` 里的 `mappedStatements` 表中查找对应的 `MappedStatement`，然后委托 `SqlSession` → `Executor` → `StatementHandler` / `ParameterHandler` / `ResultSetHandler` 完成整个 JDBC 执行与结果装配。
 
 ```java
 @Mapper
 public interface ProductMapper {
-
     ProductDO selectById(@Param("productId") Long productId);
 }
 ```
 
-XML：
-
 ```xml
 <mapper namespace="org.example.flashmart.product.mapper.ProductMapper">
-
     <select id="selectById" resultType="org.example.flashmart.product.entity.ProductDO">
         select id, name, price, status, created_at, updated_at
         from product
         where id = #{productId}
     </select>
-
 </mapper>
 ```
 
-对应关系：
+因此 XML 与接口之间存在两条铁的映射关系：**`namespace` 必须等于 Mapper 接口全限定名，`id` 必须等于 Mapper 方法名**。一旦启动或调用时抛出最经典的 `Invalid bound statement (not found)`，直接按四步排查：XML 是否落在 `mapper-locations` 扫描路径下、`namespace` 是否拼错、`id` 是否与方法名一致、Maven 打包时 `src/main/java` 下的 XML（如果没放 `resources`）是否被漏打进了最终 jar 包。
 
-```text
-namespace = Mapper 接口全限定名
-id = Mapper 方法名
-```
+## 参数绑定、`#{}` 与 `${}` 安全红线
 
-如果不匹配，常见报错：
+虽然单参数方法省略 `@Param` 时 XML 里可以用 `#{value}` 取到值，但工程里**强烈建议无论单参数还是多参数，一律显式标注 `@Param("xxx")`**。底层 `ParamNameResolver` 会把带注解的参数放进 `ParamMap`，既彻底告别难以阅读的 `param1`、`param2`，也能在多人重构参数顺序时避免静默错位。
 
-```text
-Invalid bound statement not found
-```
+关于 `#{}` 和 `${}` 的区别，务必从 JDBC 底层牢记：**`#{}` 是 `PreparedStatement` 的预编译占位符 `?`**，参数以纯数据形式通过 `setXxx()` 绑定，天然防 SQL 注入且能复用执行计划；**`${}` 是原样字符串拼接**，直接把内容拼进 SQL 语法树，存在极高 SQL 注入风险（更深入的预编译剖析见 [MyBatis XML 动态 SQL](/notes/java-backend/mybatis-xml-dynamic-sql)）。
 
-排查：
-
-- XML 是否放在 `mapper-locations` 能扫描到的位置。
-- `namespace` 是否写对。
-- `id` 是否和方法名一致。
-- XML 是否打进最终 jar 包。
-
-## 参数绑定
-
-单个参数：
-
-```java
-ProductDO selectById(Long productId);
-```
-
-XML 可以用：
-
-```xml
-where id = #{value}
-```
-
-但工程里更推荐显式 `@Param`：
-
-```java
-ProductDO selectById(@Param("productId") Long productId);
-```
-
-XML：
-
-```xml
-where id = #{productId}
-```
-
-多个参数必须写清：
-
-```java
-List<ProductDO> selectByStatusAndCategory(@Param("status") String status,
-                                          @Param("categoryId") Long categoryId);
-```
-
-XML：
-
-```xml
-where status = #{status}
-  and category_id = #{categoryId}
-```
-
-不要依赖 `param1`、`param2` 这种默认名字，后面维护很难读。
-
-## `#{}` 和 `${}`
-
-`#{}` 是参数占位：
-
-```xml
-where username = #{username}
-```
-
-它会使用预编译参数，能防 SQL 注入。
-
-`${}` 是字符串拼接：
-
-```xml
-order by ${sortField}
-```
-
-它会直接拼到 SQL 中，有注入风险。
-
-规则：
-
-- 普通值一律用 `#{}`。
-- 表名、列名、排序字段不得不用 `${}` 时，必须先白名单校验。
-
-排序白名单：
+工程铁律是：99% 的业务值一律使用 `#{}`；只有在 JDBC 不支持占位符的结构性位置（例如动态排序列名 `ORDER BY ${sortColumn} ${sortDirection}` 或分表表名）不得不用 `${}` 时，**必须在 Java 服务端通过不可变白名单 Map 严格转换后再传入 XML**：
 
 ```java
 private static final Map<String, String> SORT_FIELD_MAP = Map.of(
@@ -135,41 +53,13 @@ public String resolveSortField(String sortField) {
 }
 ```
 
-XML：
+同时排序方向 `sortDirection` 也必须严格限制为 `asc` 或 `desc`，绝不透传前端原始字符串。
 
-```xml
-order by ${sortColumn} ${sortDirection}
-```
+## 结果映射：自动驼峰、`resultType` 与 `resultMap`
 
-`sortDirection` 也必须限制为 `asc` 或 `desc`。
+单表查询且字段能直接对应时，使用 `resultType` 并在配置中开启下划线转驼峰（`mybatis.configuration.map-underscore-to-camel-case: true`），MyBatis 就会自动把 `created_at` 映射到 Java 属性 `createdAt`。
 
-## resultType 和 resultMap
-
-简单字段可以用 `resultType`：
-
-```xml
-<select id="selectById" resultType="org.example.flashmart.product.entity.ProductDO">
-    select id, name, price
-    from product
-    where id = #{productId}
-</select>
-```
-
-如果字段名和 Java 属性名不一致：
-
-```text
-created_at -> createdAt
-```
-
-可以开启下划线转驼峰：
-
-```yaml
-mybatis:
-  configuration:
-    map-underscore-to-camel-case: true
-```
-
-复杂映射用 `resultMap`：
+遇到多表 `LEFT JOIN`、列别名复杂或存在一对多嵌套集合时，应当使用 `resultMap` 显式声明列与属性的映射关系，并且把联表查询结果承接到专门的查询 DTO/DO，不要把不属于主表的冗余字段硬塞进数据库 Entity：
 
 ```xml
 <resultMap id="ProductDetailMap" type="org.example.flashmart.product.dto.ProductDetailDO">
@@ -187,138 +77,40 @@ mybatis:
 </select>
 ```
 
-复杂列表页建议用专门的查询 DO / DTO，不要硬塞进 Entity。
+## 主键回填、条件更新行数与批量写入
 
-## 插入后拿主键
+### 插入后自动回填自增主键
 
-```xml
-<insert id="insert" useGeneratedKeys="true" keyProperty="id">
-    insert into product (name, price, status, created_at, updated_at)
-    values (#{name}, #{price}, #{status}, now(), now())
-</insert>
-```
+使用数据库自增主键时，在 `<insert>` 上开启 `useGeneratedKeys="true"` 并指定 `keyProperty="id"`（注意这里填的是 **Java 对象的属性名**，不是数据库列名），执行 `productMapper.insert(product)` 后，MyBatis 会自动调用 JDBC `Statement.getGeneratedKeys()` 把生成的主键写回 `product.getId()`。
 
-Java：
+### 永远不要忽略 `update` 的受影响行数
 
-```java
-ProductDO product = new ProductDO();
-productMapper.insert(product);
-Long productId = product.getId();
-```
-
-如果主键没回填，检查：
-
-- 数据库是否自增主键。
-- `useGeneratedKeys` 是否开启。
-- `keyProperty` 是否是 Java 属性名，不是列名。
-
-## 更新受影响行数
-
-条件更新：
-
-```java
-int updateStatus(@Param("orderId") Long orderId,
-                 @Param("fromStatus") String fromStatus,
-                 @Param("toStatus") String toStatus);
-```
-
-XML：
+在订单状态流转、库存扣减这类并发写场景里，`update` 方法的 `int` 返回值（受影响行数）本身就是最可靠的并发乐观锁判定依据：
 
 ```xml
 <update id="updateStatus">
     update order_info
-    set status = #{toStatus},
-        updated_at = now()
-    where id = #{orderId}
-      and status = #{fromStatus}
+    set status = #{toStatus}, updated_at = now()
+    where id = #{orderId} and status = #{fromStatus}
 </update>
 ```
 
-Service：
+Service 层调用 `int affected = orderMapper.updateStatus(orderId, "WAIT_PAY", "PAID");` 后，必须校验 `if (affected != 1)` 立刻抛出业务异常，防止并发重复支付或状态回退。
 
-```java
-int affected = orderMapper.updateStatus(orderId, "WAIT_PAY", "PAID");
-if (affected != 1) {
-    throw new BizException(ErrorCode.ORDER_STATUS_INVALID);
-}
-```
+### 批量插入的两个边界
 
-不要忽略 update 返回值。并发场景里它是业务判断依据。
+使用 `<foreach collection="items" item="item" separator=",">` 拼多值 `INSERT` 时，Service 层**必须先拦截空集合**（否则会拼出非法 SQL 报错）；同时单批数量要切块控制（通常 300～1000 条一批），避免单条 SQL 超过 MySQL `max_allowed_packet` 上限或引发长时间表锁/主从延迟。
 
-## 批量操作
+## 与 Spring 事务的协作及排障速查
 
-批量插入：
+在 Spring Boot 项目中，我们永远不需要也不应该自己手动调用 `sqlSession.commit()` 或 `sqlSession.rollback()`。`mybatis-spring` 会把线程安全的 `SqlSessionTemplate` 注入到每个 Mapper 代理中，底层通过 `SpringManagedTransaction` 自动从 `TransactionSynchronizationManager` 获取当前 Spring 事务绑定的同一条数据库连接。只要在 Service 层正确标注 `@Transactional(rollbackFor = Exception.class)`，同一事务内的所有 Mapper 调用就会天然处于同一个物理事务下同生共死。
 
-```java
-int insertBatch(@Param("items") List<ProductImageDO> items);
-```
+日常开发遇到 MyBatis 异常，可按以下高频对照快速定位：
 
-XML：
-
-```xml
-<insert id="insertBatch">
-    insert into product_image (product_id, image_url, sort_no, created_at)
-    values
-    <foreach collection="items" item="item" separator=",">
-        (#{item.productId}, #{item.imageUrl}, #{item.sortNo}, now())
-    </foreach>
-</insert>
-```
-
-注意：
-
-- 列表为空要在 Service 里提前判断。
-- 一次不要塞太多，避免 SQL 太长。
-- 大批量要分批。
-
-## MyBatis 和事务
-
-在 Spring Boot 里，一般不手动操作 `SqlSession`。
-
-Service 加事务：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public void createProduct(CreateProductCommand command) {
-    productMapper.insert(product);
-    productImageMapper.insertBatch(images);
-}
-```
-
-同一个事务内的 Mapper 操作由 Spring 管理连接和提交回滚。
-
-不要在业务里手动：
-
-```java
-sqlSession.commit();
-sqlSession.rollback();
-```
-
-除非你明确不用 Spring 管理事务。
-
-## 常见问题
-
-| 问题 | 排查 |
+| 异常或现象 | 高频排查方向 |
 | --- | --- |
-| `Invalid bound statement` | namespace、id、XML 扫描路径 |
-| 参数取不到 | 是否写 `@Param`，XML 名字是否一致 |
-| 返回字段为 null | 列名、别名、驼峰映射、resultMap |
-| SQL 注入风险 | 是否用了 `${}` |
-| 批量插入失败 | 集合为空、SQL 太长、字段类型不匹配 |
-| 更新没生效 | 是否检查 affected rows |
-| 分页不对 | 是否先排序，分页插件是否配置 |
-
-## 去空话检查
-
-- [ ] namespace 等于 Mapper 全限定名。
-- [ ] XML id 等于 Mapper 方法名。
-- [ ] 多参数都写 `@Param`。
-- [ ] 普通值用 `#{}`，`${}` 只允许白名单字段。
-- [ ] 复杂映射用 `resultMap`。
-- [ ] 更新语句检查受影响行数。
-- [ ] 批量操作先判断空集合并控制批大小。
-
-## 参考
-
-- [MyBatis Java API](https://mybatis.org/mybatis-3/java-api.html)
-- [MyBatis SqlSession Javadoc](https://mybatis.org/mybatis-3/apidocs/org/apache/ibatis/session/SqlSession.html)
+| `Invalid bound statement not found` | 检查 XML `namespace`、方法 `id`、`mapper-locations` 路径及打包产物 |
+| 绑定参数报错或取不到值 | 检查是否漏写 `@Param`，以及 XML 中的属性名拼写 |
+| 查询返回的字段全部或部分为 `null` | 检查列别名、`map-underscore-to-camel-case` 配置与 `resultMap` 映射 |
+| 批量插入报错 | 检查传入集合是否为空、单批 SQL 长度及字段类型匹配 |
+| 更新没生效却不报错 | 检查 Service 是否忽略了受影响行数返回值，或 `WHERE` 条件未命中 |

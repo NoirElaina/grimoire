@@ -5,92 +5,48 @@ sidebarTitle: 登录鉴权案例
 
 # 用户登录鉴权案例
 
-> 这是一个项目案例：用注册、登录、刷新 token、退出登录串起接口设计、密码存储、JWT、Redis、拦截器和用户上下文。
+登录鉴权远不只是“校验用户名和密码，对了就返回一串 Token”。真放到线上跑起来，你马上要面对一连串安全与工程问题：密码怎么存才不怕脱库？Token 过期了怎么无感续期？用户点退出登录或者后台把违规账号封禁了，怎么让已经发出去的 JWT 立刻失效？同一线程被 Tomcat 线程池复用时，怎么保证不会把 A 用户的登录态串给 B 用户？这个案例用一套完整的**注册、登录、请求鉴权、双 Token 刷新、退出与防爆破限流**链路，把这些关键环节一次串通。
 
-## 要解决的问题
+## 整体架构：短 Access Token + Redis 长 Refresh Token
 
-登录系统不是“用户名密码对了就返回 token”这么简单。
+只签发一个 7 天有效期的纯无状态 JWT 是最常见的设计陷阱：一旦令牌泄露，攻击者可以畅行无阻 7 天；用户改密码、点退出或者被管理员封禁，服务端拿它毫无办法。更稳妥的工程方案是**双 Token 配合版本号**：
 
-至少要处理：
+<NoteTree :nodes="[
+  {
+    name: '登录鉴权双 Token 体系',
+    tag: '安全与性能折中',
+    note: '用短期 JWT 承担高频鉴权，用服务端可控的 Redis 状态兜底吊销与续期',
+    children: [
+      { name: 'Access Token（JWT）', tag: '短 TTL：30 分钟', note: '携带 userId 与 tokenVersion，随每个业务请求放在 Authorization: Bearer 头里' },
+      { name: 'Refresh Token（随机串）', tag: '长 TTL：7 天', note: '高熵随机字符串存于 Redis，专门用于换取新令牌；支持单设备退出和一次性轮换' },
+      { name: 'token_version（版本戳）', tag: '全端强退开关', note: '存表并可缓存在 Redis，修改密码或全端下线时 +1，所有旧 Access Token 瞬间失效' },
+      { name: 'AuthInterceptor + UserContext', tag: 'ThreadLocal 隔离', note: '请求进入前解析校验并写入 ThreadLocal，afterCompletion 强制清理防串号' }
+    ]
+  }
+]" />
 
-- 密码不能明文存储。
-- 登录成功后怎么签发 token。
-- token 过期后怎么刷新。
-- 用户退出后 token 怎么失效。
-- 请求进来怎么识别当前用户。
-- 登录失败次数怎么限制。
-- 被封禁用户怎么拒绝访问。
+关于 JWT 的底层签名算法、Payload 规范和密钥轮换，可以配合 [JWT 鉴权设计笔记](./jwt-auth.md) 一起看。
 
-## 推荐方案
+## 用户表设计与安全注册
 
-学习型电商项目可以用：
-
-```text
-Access Token：JWT，短 TTL，比如 30 分钟
-Refresh Token：随机字符串，长 TTL，比如 7 天，存 Redis
-Redis：保存 refresh token、登录失败计数、用户 token 版本
-拦截器：解析 access token，写入 UserContext
-```
-
-为什么不只用一个长期 JWT：
-
-- 退出登录后不好立即失效。
-- token 泄露后风险时间太长。
-- 用户权限变化不容易及时生效。
-
-## 表设计
-
-用户表：
+用户表 `user_account` 里最关键的四个字段是 `password_hash`、`status`、`token_version` 以及用户名和手机号上的唯一索引：
 
 ```sql
-create table user_account (
-    id bigint primary key auto_increment,
-    username varchar(64) not null,
-    mobile varchar(32) not null,
-    password_hash varchar(100) not null,
-    status varchar(32) not null,
-    token_version int not null default 0,
-    created_at datetime not null,
-    updated_at datetime not null,
-    unique key uk_user_account_username (username),
-    unique key uk_user_account_mobile (mobile)
+CREATE TABLE user_account (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    username VARCHAR(64) NOT NULL,
+    mobile VARCHAR(32) NOT NULL,
+    password_hash VARCHAR(100) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    token_version INT NOT NULL DEFAULT 0,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    UNIQUE KEY uk_user_account_username (username),
+    UNIQUE KEY uk_user_account_mobile (mobile)
 );
 ```
 
-重点：
-
-- `password_hash` 存哈希，不存明文。
-- `status` 控制正常、禁用、注销。
-- `token_version` 用于批量让旧 token 失效。
-- 用户名、手机号要有唯一索引兜底。
-
-## 注册接口
-
-```text
-POST /api/auth/register
-```
-
-请求：
-
-```json
-{
-  "username": "alice",
-  "mobile": "13800138000",
-  "password": "Passw0rd!"
-}
-```
-
-Controller：
-
-```java
-@PostMapping("/register")
-public ApiResult<Long> register(@Valid @RequestBody RegisterRequest request) {
-    Long userId = authService.register(request.toCommand());
-    return ApiResult.success(userId);
-}
-```
-
-Service：
+注册接口 `POST /api/auth/register` 在 Controller 层用 `@Valid` 做基础参数校验后交给 `AuthService.register`：
 
 ```java
 @Transactional(rollbackFor = Exception.class)
@@ -105,6 +61,7 @@ public Long register(RegisterCommand command) {
     UserAccountDO user = new UserAccountDO();
     user.setUsername(command.username());
     user.setMobile(command.mobile());
+    // 使用 BCryptPasswordEncoder 等自带随机盐的慢哈希算法，绝不存明文或普通 MD5
     user.setPasswordHash(passwordEncoder.encode(command.password()));
     user.setStatus(UserStatus.NORMAL.name());
     user.setTokenVersion(0);
@@ -113,35 +70,11 @@ public Long register(RegisterCommand command) {
 }
 ```
 
-业务校验之外，还要靠数据库唯一索引防并发重复注册。
+这里有两点要注意：一是密码必须用 `BCryptPasswordEncoder` / Argon2 这类带随机盐且计算成本可控的单向哈希算法，绝不能用无盐 MD5/SHA256；二是代码里的 `existsByUsername` 只能挡住正常请求，并发注册同一个用户名时必须依靠 `uk_user_account_username` 和 `uk_user_account_mobile` 唯一索引做最终防线，并在全局异常处理器里把 `DuplicateKeyException` 翻译成友好的业务提示。
 
-## 登录接口
+## 登录、防爆破限流与双 Token 签发
 
-```text
-POST /api/auth/login
-```
-
-请求：
-
-```json
-{
-  "account": "alice",
-  "password": "Passw0rd!"
-}
-```
-
-返回：
-
-```json
-{
-  "accessToken": "eyJhbGciOi...",
-  "accessTokenExpireSeconds": 1800,
-  "refreshToken": "9a0e0e6a0f...",
-  "refreshTokenExpireSeconds": 604800
-}
-```
-
-Service：
+登录接口 `POST /api/auth/login` 的执行顺序非常讲究：**先查失败限流 -> 查账号并比对密码哈希 -> 检查账号状态 -> 清理失败计数 -> 签发双 Token**。
 
 ```java
 public LoginTokenVO login(LoginCommand command) {
@@ -150,6 +83,7 @@ public LoginTokenVO login(LoginCommand command) {
     UserAccountDO user = userMapper.selectByAccount(command.account());
     if (user == null || !passwordEncoder.matches(command.password(), user.getPasswordHash())) {
         recordLoginFailure(command.account());
+        // 统一返回模糊错误，严禁暴露“账号不存在”还是“密码错误”，防止撞库枚举
         throw new BizException(ErrorCode.ACCOUNT_OR_PASSWORD_ERROR);
     }
 
@@ -162,16 +96,26 @@ public LoginTokenVO login(LoginCommand command) {
 }
 ```
 
-不要告诉前端是“用户名不存在”还是“密码错误”，避免被枚举账号。
+防爆破限流通过 Redis 记录 `flashmart:auth:login-failure:{account}` 的 10 分钟窗口失败次数，达到 5 次直接抛出 `LOGIN_TOO_FREQUENT`：
 
-## 签发 token
+```java
+private void recordLoginFailure(String account) {
+    String key = AuthRedisKeys.loginFailure(account);
+    Long count = stringRedisTemplate.opsForValue().increment(key);
+    if (count != null && count == 1) {
+        stringRedisTemplate.expire(key, Duration.ofMinutes(10));
+    }
+}
+```
 
-Access Token 放用户 ID 和版本号：
+注意在极端情况下，如果 `increment` 执行成功但紧接着进程崩溃没来得及执行 `expire`，这个 Key 就会变成永不过期的“永久封禁”。生产环境应当用一小段 Lua 脚本把 `INCR` 和 `EXPIRE` 合并成原子操作。
+
+校验通过后，`issueTokens` 同时生成短期 JWT 和长期随机 Refresh Token，并把 Refresh Token 写入 Redis（`flashmart:auth:refresh-token:{token} -> userId`，TTL 7 天）：
 
 ```java
 public String createAccessToken(UserAccountDO user) {
     Instant now = Instant.now();
-    return jwtBuilder
+    return Jwts.builder()
         .subject(user.getId().toString())
         .claim("tokenVersion", user.getTokenVersion())
         .issuedAt(Date.from(now))
@@ -179,49 +123,24 @@ public String createAccessToken(UserAccountDO user) {
         .signWith(secretKey)
         .compact();
 }
-```
 
-Refresh Token 用随机字符串：
-
-```java
 private LoginTokenVO issueTokens(UserAccountDO user) {
     String accessToken = jwtTokenProvider.createAccessToken(user);
     String refreshToken = UUID.randomUUID().toString().replace("-", "");
-
-    String refreshKey = AuthRedisKeys.refreshToken(refreshToken);
     stringRedisTemplate.opsForValue().set(
-        refreshKey,
+        AuthRedisKeys.refreshToken(refreshToken),
         user.getId().toString(),
         refreshTokenTtl
     );
-
     return new LoginTokenVO(accessToken, accessTokenTtl.toSeconds(), refreshToken, refreshTokenTtl.toSeconds());
 }
 ```
 
-Redis key：
+签名密钥 `secretKey` 必须从环境变量或配置中心注入，严禁硬编码提交到 Git；同时确保日志切面和网关日志不会把请求体里的 `password` 以及请求头里的 `Authorization` 打印出来。
 
-```java
-public final class AuthRedisKeys {
+## 拦截器鉴权与 `ThreadLocal` 上下文清理
 
-    private static final String APP = "flashmart";
-
-    private AuthRedisKeys() {
-    }
-
-    public static String refreshToken(String refreshToken) {
-        return APP + ":auth:refresh-token:" + refreshToken;
-    }
-
-    public static String loginFailure(String account) {
-        return APP + ":auth:login-failure:" + account;
-    }
-}
-```
-
-## 请求鉴权
-
-拦截器：
+业务请求到达 Controller 之前，由注册在 Spring MVC 链路上的 `AuthInterceptor`（执行时机详见 [过滤器与拦截器](./filter-interceptor.md) 与 [Spring MVC 请求链路](./spring-mvc-request-flow.md)）完成统一鉴权：
 
 ```java
 public class AuthInterceptor implements HandlerInterceptor {
@@ -242,6 +161,7 @@ public class AuthInterceptor implements HandlerInterceptor {
         }
 
         JwtUser jwtUser = jwtTokenProvider.parse(token);
+        // 高并发生产场景可将 status 与 tokenVersion 缓存在 Redis，避免每次请求回查 DB
         UserAccountDO user = userMapper.selectById(jwtUser.userId());
         if (user == null || !UserStatus.NORMAL.name().equals(user.getStatus())) {
             throw new BizException(ErrorCode.UNAUTHORIZED);
@@ -253,42 +173,23 @@ public class AuthInterceptor implements HandlerInterceptor {
         UserContext.set(new CurrentUser(user.getId(), user.getUsername()));
         return true;
     }
+
+    @Override
+    public void afterCompletion(HttpServletRequest request,
+                                HttpServletResponse response,
+                                Object handler,
+                                Exception ex) {
+        // 关键：无论 Controller 正常返回还是抛异常，必须清理 ThreadLocal
+        UserContext.clear();
+    }
 }
 ```
 
-`afterCompletion` 里清理上下文：
+`afterCompletion` 里的 `UserContext.clear()` 绝不能省。Servlet 容器（Tomcat）用的是固定线程池，如果不清理，这个线程下一次处理一个公开接口或未覆盖上下文的请求时，就会意外读到上一个用户的身份信息，造成极其严重的数据越权串号（详见 [ThreadLocal 内存泄漏与线程复用](./threadlocal.md)）。
 
-```java
-@Override
-public void afterCompletion(HttpServletRequest request,
-                            HttpServletResponse response,
-                            Object handler,
-                            Exception ex) {
-    UserContext.clear();
-}
-```
+## 令牌刷新轮换与单端 / 全端退出
 
-否则线程池复用时可能串用户。
-
-## 刷新 token
-
-```text
-POST /api/auth/refresh
-```
-
-流程：
-
-```text
-1. 前端提交 refreshToken
-2. 查 Redis
-3. Redis 不存在：刷新失败，重新登录
-4. 查用户状态
-5. 签发新 accessToken 和 refreshToken
-6. 删除旧 refreshToken
-7. 写入新 refreshToken
-```
-
-代码：
+当 Access Token 过期（前端收到 401）时，客户端携带 Refresh Token 调用 `POST /api/auth/refresh` 换取一对新令牌：
 
 ```java
 public LoginTokenVO refresh(String refreshToken) {
@@ -304,109 +205,17 @@ public LoginTokenVO refresh(String refreshToken) {
         throw new BizException(ErrorCode.UNAUTHORIZED);
     }
 
+    // 刷新令牌轮换（Rotation）：立即作废旧 Refresh Token，签发全新一对令牌
     stringRedisTemplate.delete(oldKey);
     return issueTokens(user);
 }
 ```
 
-更严格时，可以用 Lua 保证旧 refresh token 只被刷新一次。
+在并发刷新更严格的场景里，可以用 Redis 的 `GETDEL`（Redis 6.2+）或 Lua 脚本把“读取并删除旧 Refresh Token”做成原子操作，保证同一个 Refresh Token 绝对只能成功刷新一次，一旦被重放就能立刻察觉异常。
 
-## 退出登录
+退出登录则分两种粒度：
 
-```text
-POST /api/auth/logout
-```
+- **单设备退出（`POST /api/auth/logout`）**：删除 Redis 中对应的 `refreshToken` Key，当前设备的短期 Access Token 在剩余窗口自然过期（若需要立刻作废当前 Access Token，也可将其 `jti` 写入剩余 TTL 的黑名单）。
+- **修改密码 / 踢下线全端退出（`logoutAll`）**：在事务内执行 `userMapper.increaseTokenVersion(userId)`（并同步更新或删除用户状态缓存）。因为所有已签发 Access Token 里都带着旧的 `tokenVersion`，下一次请求经过 `AuthInterceptor` 时版本号比对失败，所有终端立刻被迫重新登录。
 
-如果前端带 refresh token：
-
-```java
-public void logout(String refreshToken) {
-    if (StringUtils.hasText(refreshToken)) {
-        stringRedisTemplate.delete(AuthRedisKeys.refreshToken(refreshToken));
-    }
-}
-```
-
-如果要让所有 access token 也立即失效：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public void logoutAll(Long userId) {
-    userMapper.increaseTokenVersion(userId);
-}
-```
-
-因为 access token 里带了 `tokenVersion`，版本号变化后旧 token 解析成功也会被拒绝。
-
-## 登录失败限流
-
-Redis 记录失败次数：
-
-```java
-private void recordLoginFailure(String account) {
-    String key = AuthRedisKeys.loginFailure(account);
-    Long count = stringRedisTemplate.opsForValue().increment(key);
-    if (count != null && count == 1) {
-        stringRedisTemplate.expire(key, Duration.ofMinutes(10));
-    }
-}
-```
-
-检查：
-
-```java
-private void checkLoginRateLimit(String account) {
-    String key = AuthRedisKeys.loginFailure(account);
-    String countText = stringRedisTemplate.opsForValue().get(key);
-    int count = StringUtils.hasText(countText) ? Integer.parseInt(countText) : 0;
-    if (count >= 5) {
-        throw new BizException(ErrorCode.LOGIN_TOO_FREQUENT);
-    }
-}
-```
-
-生产里可以用 Lua 保证 `INCR + EXPIRE` 原子性。
-
-## 安全检查
-
-- 密码必须哈希存储，不能明文。
-- 登录失败不要暴露账号是否存在。
-- access token TTL 不要太长。
-- refresh token 要能服务端失效。
-- 退出登录要删除 refresh token。
-- 用户禁用后要拒绝继续访问。
-- 用户上下文必须请求结束后清理。
-- 密钥从配置注入，不提交 Git。
-- 接口日志不要打印 token 和密码。
-
-## 测试用例
-
-至少测：
-
-- 注册成功。
-- 重复用户名注册失败。
-- 重复手机号注册失败。
-- 密码错误登录失败。
-- 禁用用户登录失败。
-- 登录成功返回 access token 和 refresh token。
-- access token 过期后不能访问。
-- refresh token 可以换新 token。
-- refresh token 使用后旧值失效。
-- logout 后 refresh token 失效。
-- tokenVersion 增加后旧 access token 失效。
-
-## 去空话检查
-
-- [ ] 密码只存 hash。
-- [ ] JWT 是短期 access token，不是无限期登录凭证。
-- [ ] refresh token 存 Redis 并可删除。
-- [ ] 拦截器写入用户上下文，并在请求结束清理。
-- [ ] 用户禁用、token 版本变化能让旧 token 失效。
-- [ ] 登录失败有限流。
-
-## 关联笔记
-
-- [JWT 鉴权设计笔记](/notes/java-backend/jwt-auth)
-- [过滤器与拦截器](/notes/java-backend/filter-interceptor)
-- [RedisTemplate JSON 序列化配置](/notes/redis/redis-template-json)
-- [Spring MVC 请求链路](/notes/java-backend/spring-mvc-request-flow)
+把这套流程写完后，集成测试应当完整覆盖：正常注册与用户名/手机号并发重复拦截、错密失败计数与超限拦截、禁用账号拒绝登录、正常登录双 Token 签发、Access Token 过期拒绝访问、Refresh Token 换新且旧值立即作废、单端 `logout` 删 Refresh Token，以及 `tokenVersion` 递增后旧 Access Token 立刻失效。如果序列化用户信息到 Redis，也可以顺手核对 [RedisTemplate JSON 序列化配置](/notes/redis/redis-template-json.md) 避免默认 JDK 序列化乱码。

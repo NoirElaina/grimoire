@@ -5,9 +5,11 @@ sidebarTitle: 统一异常与错误码
 
 # 统一异常与错误码
 
-> 后端接口不能靠一堆 `RuntimeException("失败了")` 过日子。错误码要让前端能处理、日志能定位、排查能闭环。
+一个后端服务好不好维护、前后端联调顺不顺畅，看它的异常处理和错误码设计就能猜个八九不离十。好的错误体系需要同时服务三类人：**前端拿到稳定的错误码就能写分支交互，值班开发拿到 `traceId` 和分级的日志就能瞬间定位根因，外部调用方永远看不到裸露的内部堆栈**。
 
-## 统一响应结构
+## 统一响应结构与错误码契约
+
+接口响应通常收口为不可变的 `ApiResult<T>` 结构，无论成功还是失败，都携带 `code`、`message`、`data` 和当前链路 `traceId`：
 
 ```java
 public record ApiResult<T>(
@@ -30,67 +32,15 @@ public record ApiResult<T>(
 }
 ```
 
-成功和失败都带 `traceId`，方便用户截图后定位日志。
+对于文件流下载、SSE 事件推送以及第三方支付平台的固定协议回调，应当保留不套 `ApiResult` 的原生输出通道。
 
-文件下载、SSE、第三方回调可以不走这个结构。
+错误码统一收拢在 `ErrorCode` 枚举中，避免魔法字符串散落在各个 Service 里。命名上推荐使用**带模块前缀、见名知意的语义化字符串码**（如 `PARAM_INVALID`、`UNAUTHORIZED`、`USER_DISABLED`、`ORDER_NOT_FOUND`、`ORDER_STATUS_INVALID`、`STOCK_NOT_ENOUGH`、`COUPON_EXPIRED`、`SYSTEM_ERROR`），或者严格按业务号段划分的数字码（如 `10xxxx` 通用参数、`20xxxx` 用户、`30xxxx` 订单），切忌出现 `ERROR_001`、`FAIL`、`BAD` 这类毫无信息量的编码。
 
-## 错误码枚举
+围绕错误码有一条必须死守的前后端契约：**`message` 提示文案可以随产品优化随时微调，但 `code` 一旦发布并被前端或外部调用方依赖，就绝不能随意改名**；前端所有分支跳转（比如跳登录页、刷新订单状态、弹库存不足提示）一律只认 `code`，绝不拿中文 `message` 做 `if` 字符串匹配。
 
-```java
-public enum ErrorCode {
+## 业务异常 `BizException` 与全局收口
 
-    SUCCESS("SUCCESS", "成功"),
-    PARAM_INVALID("PARAM_INVALID", "参数错误"),
-    UNAUTHORIZED("UNAUTHORIZED", "请先登录"),
-    FORBIDDEN("FORBIDDEN", "没有权限"),
-    RESOURCE_NOT_FOUND("RESOURCE_NOT_FOUND", "资源不存在"),
-    ORDER_STATUS_INVALID("ORDER_STATUS_INVALID", "订单状态不正确"),
-    STOCK_NOT_ENOUGH("STOCK_NOT_ENOUGH", "库存不足"),
-    TOO_MANY_REQUESTS("TOO_MANY_REQUESTS", "请求过于频繁"),
-    SYSTEM_ERROR("SYSTEM_ERROR", "系统异常");
-
-    private final String code;
-    private final String message;
-
-    ErrorCode(String code, String message) {
-        this.code = code;
-        this.message = message;
-    }
-
-    public String code() {
-        return code;
-    }
-
-    public String message() {
-        return message;
-    }
-}
-```
-
-错误码命名建议：
-
-```text
-PARAM_INVALID
-USER_DISABLED
-ORDER_NOT_FOUND
-ORDER_STATUS_INVALID
-COUPON_ALREADY_RECEIVED
-STOCK_NOT_ENOUGH
-MQ_SEND_FAILED
-```
-
-不要这样：
-
-```text
-ERROR_001
-FAIL
-BAD
-EXCEPTION
-```
-
-数字码不是不能用，但学习和项目笔记里字符串码更直观。
-
-## 业务异常
+Service 层遇到可预期的业务校验失败时，不要通过返回 `false`、`null` 或魔法数字让 Controller 去猜到底哪里出了错，而是直接抛出继承自 `RuntimeException` 的自定义业务异常 `BizException`：
 
 ```java
 public class BizException extends RuntimeException {
@@ -113,23 +63,9 @@ public class BizException extends RuntimeException {
 }
 ```
 
-Service 里抛业务异常：
+继承 `RuntimeException`（非受检异常）有两个关键好处：一是调用链上无需层层声明 `throws`，二是 Spring 声明式事务默认对 `RuntimeException` 自动触发回滚。
 
-```java
-public void pay(Long orderId, Long userId) {
-    OrderDO order = orderMapper.selectById(orderId);
-    if (order == null || !Objects.equals(order.getUserId(), userId)) {
-        throw new BizException(ErrorCode.RESOURCE_NOT_FOUND);
-    }
-    if (!OrderStatus.WAIT_PAY.name().equals(order.getStatus())) {
-        throw new BizException(ErrorCode.ORDER_STATUS_INVALID);
-    }
-}
-```
-
-不要在 Service 返回 `false`、`null` 让 Controller 猜原因。
-
-## 全局异常处理
+所有从 Controller 向上冒出的异常，统一交由 `@RestControllerAdvice` 标注的 `GlobalExceptionHandler` 分级处理（底层由 `ExceptionHandlerExceptionResolver` 驱动，参见 [Spring MVC 请求链路](/notes/java-backend/spring-mvc-request-flow)）：
 
 ```java
 @RestControllerAdvice
@@ -159,158 +95,28 @@ public class GlobalExceptionHandler {
 }
 ```
 
-关键点：
+这样写完之后，**Controller 里绝不应该再出现满屏重复的 `try-catch`**。如果在 Controller 里手动 `catch (Exception ex)` 返回错误，不仅代码极其冗余，还会破坏全局日志格式，甚至掩盖真实根因。
 
-- 业务异常不一定要打 error 日志。
-- 未知异常必须打 error 日志和堆栈。
-- 返回给前端的未知异常统一成 `SYSTEM_ERROR`。
-- 不把异常堆栈直接返回给前端。
+## HTTP 状态码策略与日志分级纪律
 
-## HTTP 状态码怎么用
+在对外返回错误时，关于 HTTP 状态码通常有两种工程风格：
 
-两种常见风格：
+- **业务统一返回 HTTP 200**：所有业务失败都在 JSON 体的 `code` 字段表达。优点是前端 HTTP 拦截器处理极简，不会触发浏览器控制台大面积标红；缺点是网关、APM 监控和负载指标无法直接通过 HTTP 状态码区分业务失败与成功。
+- **语义化 HTTP 状态码表达大类**：参数错误回 `400`、未登录回 `401`、无权限回 `403`、资源不存在回 `404`、限流回 `429`、服务端未知崩溃回 `500`，同时响应体里依然携带细粒度业务 `code`。RESTful 对外开放平台和大型生产微服务通常倾向这种更标准的做法。
 
-### 业务统一 200
+与状态码同样重要的是**异常日志的分级纪律**。线上告警之所以经常变成“狼来了”，最常见的原因就是把所有可预期的业务失败全打成了 `log.error`：
 
-```json
-{
-  "code": "ORDER_STATUS_INVALID",
-  "message": "订单状态不正确"
-}
-```
-
-优点：前端处理简单。
-
-缺点：网关、监控不容易从 HTTP 状态看出失败。
-
-### HTTP 状态表达大类
-
-| 场景 | HTTP 状态 |
-| --- | --- |
-| 参数错误 | 400 |
-| 未登录 | 401 |
-| 无权限 | 403 |
-| 资源不存在 | 404 |
-| 限流 | 429 |
-| 系统异常 | 500 |
-
-学习项目可以先统一 200，但要知道生产项目可能需要更标准的 HTTP 状态。
-
-## 错误码分层
-
-可以按模块前缀：
-
-```text
-USER_NOT_FOUND
-USER_DISABLED
-AUTH_TOKEN_EXPIRED
-ORDER_NOT_FOUND
-ORDER_STATUS_INVALID
-PRODUCT_OFF_SHELF
-STOCK_NOT_ENOUGH
-COUPON_EXPIRED
-```
-
-也可以按数字段：
-
-```text
-100001 参数错误
-200001 用户不存在
-300001 订单不存在
-```
-
-无论哪种，都要有规则：
-
-- 错误码不能随便改。
-- message 可以优化，code 要稳定。
-- 前端逻辑判断用 code，不用 message。
-- 同一个错误不要到处定义多个 code。
-
-## 日志级别
-
-| 异常 | 建议日志 |
-| --- | --- |
-| 参数校验失败 | 不打或 debug |
-| 用户未登录 | 不打或 debug |
-| 业务状态不满足 | info 或不打 |
-| 库存不足 | info 或不打 |
-| 外部服务超时 | warn |
-| 数据库异常 | error |
-| 空指针、未知异常 | error |
-
-不要把可预期业务失败都打成 error。
-
-否则日志会被“库存不足”“参数错误”淹没，真正系统异常反而看不见。
-
-## Controller 不要到处 try-catch
-
-错误示例：
-
-```java
-@PostMapping("/orders")
-public ApiResult<Long> create(@RequestBody CreateOrderRequest request) {
-    try {
-        return ApiResult.success(orderService.create(request));
-    } catch (Exception ex) {
-        return ApiResult.fail(ErrorCode.SYSTEM_ERROR);
-    }
-}
-```
-
-问题：
-
-- 吞掉真实异常。
-- 每个接口重复。
-- 事务可能因为异常被吞而不回滚。
-- 日志不统一。
-
-正确做法：让异常抛出去，交给全局异常处理。
-
-## 事务里的异常
-
-如果方法有事务：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public void createOrder(CreateOrderCommand command) {
-    orderMapper.insert(order);
-    if (stockNotEnough) {
-        throw new BizException(ErrorCode.STOCK_NOT_ENOUGH);
-    }
-}
-```
-
-不要 catch 后不抛：
-
-```java
-try {
-    orderMapper.insert(order);
-} catch (Exception ex) {
-    log.error("create order failed", ex);
-}
-```
-
-这样事务可能提交部分数据。
-
-## 错误码文档
-
-项目里最好维护一张错误码表：
-
-| code | message | 场景 | 前端处理 |
+| 异常类别 | 典型例子 | 推荐日志级别 | 原因说明 |
 | --- | --- | --- | --- |
-| `PARAM_INVALID` | 参数错误 | 请求参数不合法 | 提示字段错误 |
-| `UNAUTHORIZED` | 请先登录 | token 缺失/过期 | 跳登录 |
-| `ORDER_STATUS_INVALID` | 订单状态不正确 | 重复支付/取消 | 刷新订单 |
-| `STOCK_NOT_ENOUGH` | 库存不足 | 创建订单 | 提示用户 |
-| `SYSTEM_ERROR` | 系统异常 | 未知异常 | 通用错误页 |
+| 参数格式错误 / 未登录 | 手机号非法、Token 过期 | 不打或 `debug` | 属于客户端常规输入或会话过期，非服务端故障 |
+| 预期业务状态拒绝 | 库存不足、订单已支付、优惠券已领完 | `info` 或不打 | 正常业务规则拦截，海量并发下打 `error` 会彻底淹没真实告警 |
+| 外部依赖抖动 | 下游 RPC 超时、第三方接口限流 | `warn` | 需要关注依赖健康度并配合重试/熔断指标观测 |
+| 基础设施与代码缺陷 | 数据库连接异常、`NullPointerException`、未知 `Exception` | **`error` + 完整堆栈** | 真正的系统缺陷，必须触发值班告警并立刻排查 |
 
-错误码一旦被前端依赖，就不要随手改名。
+服务端记下完整堆栈的同时，返回给前端的未知异常一律折叠为 `SYSTEM_ERROR`，严禁将堆栈信息、SQL 语句或内部类名吐给客户端。
 
-## 去空话检查
+## 事务场景下切忌吞掉异常
 
-- [ ] 接口失败返回稳定 `code`，不是只返回中文 message。
-- [ ] 业务异常和系统异常分开。
-- [ ] 未知异常打 error 日志，但不把堆栈返回前端。
-- [ ] Controller 不到处写重复 try-catch。
-- [ ] 事务方法不吞异常。
-- [ ] 前端逻辑判断用错误码，不用中文文案。
+异常设计还直接关系到数据一致性。在标注了 `@Transactional(rollbackFor = Exception.class)` 的方法里，Spring 的事务切面是靠“捕获从目标方法抛出的异常”来决定回滚的（详见 [Spring 事务回滚规则](/notes/java-backend/transactional-rollback) 与 [Spring 事务失效场景](/notes/java-backend/transaction-failure-scenarios)）。如果你在事务方法内部写了一个 `try { orderMapper.insert(order); } catch (Exception ex) { log.error("...", ex); }` 却没有把异常重新抛出，事务拦截器就会误以为方法执行成功并把前半段 SQL 直接提交进数据库，留下半残脏数据。如果确实需要在事务内捕获异常做补偿或记录日志，务必在 `catch` 块末尾重新抛出，或显式调用 `TransactionAspectSupport.currentTransactionStatus().setRollbackOnly()` 标记回滚。
+
+在多人协作的项目里，把核心错误码、默认提示文案、触发场景和前端预期处理动作整理成一张活文档（或从枚举自动生成进 OpenAPI 文档）同步给客户端团队，能省掉大量“这个报错前端该弹窗还是跳登录”的来回沟通成本。

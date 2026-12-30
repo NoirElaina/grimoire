@@ -5,11 +5,11 @@ sidebarTitle: 事务与外部副作用
 
 # 本地事务与外部副作用
 
-> 事务只管数据库，不管 MQ、Redis、HTTP、文件和短信。项目里最容易出事故的地方，正是“数据库回滚了，外部动作已经发生”。
+本地数据库事务（`@Transactional`）的能力边界非常明确：**它只能回滚参与同一个事务管理器的数据库连接操作**。凡是跳出当前 JDBC 连接的动作——发 RabbitMQ 消息、删 Redis 缓存、调第三方支付 HTTP 接口、发短信、写本地文件——全都是**外部副作用**。线上很多“幽灵消息”和“幽灵扣款”事故，根源都是把外部副作用直接写在了事务方法里，结果数据库事务回滚了，外部消息却已经发了出去。
 
-## afterCommit
+## 轻量方案：`TransactionSynchronization.afterCommit`
 
-订单创建后发送消息：
+对于允许极低概率丢失、风险可控的普通通知或缓存淘汰，可以通过 `TransactionSynchronizationManager` 注册一个事务同步回调，把外部动作推迟到**数据库真正提交成功之后**再执行：
 
 ```java
 @Transactional(rollbackFor = Exception.class)
@@ -18,7 +18,6 @@ public Long createOrder(CreateOrderCommand command) {
     orderMapper.insert(order);
 
     OrderCreatedEvent event = new OrderCreatedEvent(order.getId(), order.getOrderNo());
-
     TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
         @Override
         public void afterCommit() {
@@ -29,69 +28,52 @@ public Long createOrder(CreateOrderCommand command) {
             );
         }
     });
-
     return order.getId();
 }
 ```
 
-优点：
+这套写法的优点是简单直接：只要数据库事务回滚，`afterCommit()` 根本不会执行，彻底杜绝了“库回滚但消息发出”的倒挂现象。但它的弱点同样致命——**它解决不了提交之后的丢失问题**：一旦数据库已经 `COMMIT`，紧接着在执行 `afterCommit()` 时 MQ 网络闪断，或者应用进程刚好宕机重启，这条事件就永远丢了。因此，`afterCommit` 绝不是核心业务的最终可靠方案。
 
-- 数据库提交后才发消息。
-- 事务回滚不会发消息。
-- 适合学习项目和低风险通知。
+## 可靠事件投递：Transactional Outbox（本地消息表）模式
 
-缺点：
+要保证“业务数据提交了，下游事件就一定能发出去；业务回滚了，事件也绝不存在”，工程界最成熟、落地成本最低的方案就是 **Transactional Outbox（本地消息表）模式**。它的核心思想非常朴素：**在本地事务里根本不碰 MQ，而是把待发送的事件作为一条普通记录，和业务表写进同一个数据库的同一事务里**，借助单库 ACID 事务捆绑两者的原子性，再由后台任务异步投递并持续重试。
 
-- `afterCommit` 里发 MQ 失败，数据库已经提交。
-- 失败后如果没有重试，消息会丢。
-- 应用进程在提交后、发送前崩溃时也可能丢事件。
+<NoteFlow :steps="[
+  {
+    title: '1. 业务与事件同库同事务落盘',
+    tag: '本地 ACID 保障',
+    desc: '开启本地事务，先写订单表，再向同一数据库的 outbox_event 表插入一条 status=PENDING 的事件记录，随后直接提交事务。'
+  },
+  {
+    title: '2. 后台任务定时扫描待发事件',
+    tag: '异步 Relay',
+    desc: '独立调度任务（或 CDC 监听 binlog）按 status=PENDING 且 next_retry_at <= now() 批量捞取待投递事件。'
+  },
+  {
+    title: '3. 投递 MQ 并推进状态',
+    tag: '退避重试',
+    desc: '发送成功（配合 Broker 确认）则将记录更新为 SENT；发送失败则递增 retry_count 并按指数退避计算 next_retry_at 等待下次重试，超过上限转 FAILED 触发告警。'
+  },
+  {
+    title: '4. 消费端基于 event_id 幂等处理',
+    tag: '至少一次投递',
+    desc: '由于网络超时或重试可能造成同一事件被重复投递，消费端必须依赖 event_id 唯一索引去重，最终达成端到端的精确一次效果。'
+  }
+]" />
 
-所以 `afterCommit` 不是可靠消息最终方案。
-
-## outbox 模式
-
-核心思想：
-
-```text
-业务数据和事件记录放进同一个本地事务
-事务提交后，再由异步任务发送事件
-发送成功标记完成
-发送失败继续重试
-```
-
-流程：
-
-```text
-1. 开启本地事务
-2. 写订单表
-3. 写 outbox_event 表
-4. 提交事务
-5. 后台任务扫描待发送事件
-6. 发送 MQ
-7. 发送成功后标记 SENT
-8. 发送失败增加 retry_count，等待下次重试
-```
-
-这样至少保证：
-
-```text
-订单提交了 -> outbox 事件也一定存在
-订单回滚了 -> outbox 事件也不存在
-```
-
-## outbox 表设计
+### Outbox 表结构与索引设计
 
 ```sql
 create table outbox_event (
     id bigint primary key auto_increment,
-    event_id varchar(64) not null,
-    aggregate_type varchar(64) not null,
-    aggregate_id varchar(64) not null,
-    event_type varchar(64) not null,
-    payload json not null,
-    status varchar(32) not null,
-    retry_count int not null default 0,
-    next_retry_at datetime not null,
+    event_id varchar(64) not null,          -- 全局唯一事件 ID，供消费端幂等去重
+    aggregate_type varchar(64) not null,    -- 聚合类型，如 ORDER
+    aggregate_id varchar(64) not null,      -- 业务主键，如订单 ID
+    event_type varchar(64) not null,        -- 事件类型，如 ORDER_CREATED
+    payload json not null,                  -- 序列化后的事件载荷
+    status varchar(32) not null,            -- PENDING / SENT / FAILED
+    retry_count int not null default 0,     -- 已重试次数
+    next_retry_at datetime not null,        -- 下次允许重试的时间点
     created_at datetime not null,
     updated_at datetime not null,
     unique key uk_outbox_event_event_id (event_id),
@@ -99,177 +81,51 @@ create table outbox_event (
 );
 ```
 
-字段含义：
+联合索引 `idx_outbox_event_status_retry(status, next_retry_at)` 能让后台扫描任务高效命中待发送队列，避免全表扫描。
 
-| 字段 | 含义 |
-| --- | --- |
-| `event_id` | 事件唯一 ID，用于幂等 |
-| `aggregate_type` | 聚合类型，如 `ORDER` |
-| `aggregate_id` | 业务 ID，如订单 ID |
-| `event_type` | 事件类型 |
-| `payload` | 消息体 |
-| `status` | `PENDING` / `SENT` / `FAILED` |
-| `retry_count` | 重试次数 |
-| `next_retry_at` | 下次重试时间 |
+### 后台投递与消费端幂等闭环
 
-## 写业务和 outbox
+在多实例部署环境下，定时任务（如 `@Scheduled(fixedDelay = 3000)`）可能同时在多台机器上跑。为了避免多个实例同时捞到同一条 `PENDING` 记录重复发消息，可以采用乐观锁抢占（`UPDATE outbox_event SET status = 'PROCESSING' WHERE id = ? AND status = 'PENDING'`）、MySQL 8 的 `SELECT ... FOR UPDATE SKIP LOCKED`，或者分布式任务调度框架分片执行。结合 [RabbitMQ 生产者可靠性](/notes/rabbitmq/producer-reliability) 开启 Confirm 确认后，即可把状态安全推进为 `SENT`。
 
-```java
-@Transactional(rollbackFor = Exception.class)
-public Long createOrder(CreateOrderCommand command) {
-    OrderDO order = orderFactory.create(command);
-    orderMapper.insert(order);
-
-    OutboxEventDO event = new OutboxEventDO();
-    event.setEventId(UUID.randomUUID().toString());
-    event.setAggregateType("ORDER");
-    event.setAggregateId(order.getId().toString());
-    event.setEventType("ORDER_CREATED");
-    event.setPayload(writeJson(new OrderCreatedEvent(order.getId(), order.getOrderNo())));
-    event.setStatus("PENDING");
-    event.setNextRetryAt(LocalDateTime.now());
-    outboxEventMapper.insert(event);
-
-    return order.getId();
-}
-```
-
-这一步不发 MQ，只写本地数据库。
-
-## 异步发送任务
-
-```java
-@Scheduled(fixedDelay = 3000)
-public void publishPendingEvents() {
-    List<OutboxEventDO> events = outboxEventMapper.selectPending(LocalDateTime.now(), 100);
-    for (OutboxEventDO event : events) {
-        publishOne(event);
-    }
-}
-```
-
-发送单条：
-
-```java
-public void publishOne(OutboxEventDO event) {
-    try {
-        rabbitTemplate.convertAndSend(resolveExchange(event), resolveRoutingKey(event), event.getPayload());
-        outboxEventMapper.markSent(event.getId(), LocalDateTime.now());
-    } catch (Exception ex) {
-        int nextRetryCount = event.getRetryCount() + 1;
-        LocalDateTime nextRetryAt = LocalDateTime.now().plusSeconds(backoffSeconds(nextRetryCount));
-        outboxEventMapper.markRetry(event.getId(), nextRetryCount, nextRetryAt);
-    }
-}
-```
-
-注意：
-
-- 发送任务可能多实例同时跑，要避免重复抢同一条。
-- 可以用状态机、乐观锁、`select for update` 或分布式锁。
-- 即使重复发送，消费者也必须幂等。
-
-## 消费者幂等
-
-因为 outbox 可能重复发送，消费者要用 `event_id` 做幂等。
-
-```sql
-create table mq_consume_record (
-    id bigint primary key auto_increment,
-    event_id varchar(64) not null,
-    consumer_name varchar(64) not null,
-    consumed_at datetime not null,
-    unique key uk_consume_event_consumer (event_id, consumer_name)
-);
-```
-
-消费：
+即便发送端做了防重，分布式网络里“MQ 收到消息但更新 `SENT` 前进程崩溃”依然可能触发重复发送，因此**消费端幂等是不可妥协的最后一道防线**（详见 [MQ 幂等](/notes/rabbitmq/message-idempotency)）。消费端建一张去重表 `mq_consume_record`，对 `(event_id, consumer_name)` 建立唯一索引，在消费本地事务里先执行 `INSERT IGNORE`：
 
 ```java
 @Transactional(rollbackFor = Exception.class)
 public void handle(OrderCreatedEvent event) {
     boolean inserted = consumeRecordMapper.insertIgnore(event.eventId(), "stock-service") == 1;
     if (!inserted) {
-        return;
+        return; // 已消费过，直接幂等返回
     }
-
     stockService.freezeStock(event.orderId());
 }
 ```
 
-唯一索引是最终兜底。
+如果业务执行失败抛出异常，去重记录会和业务修改一起回滚，保证消息下次重新投递时依然能被正常消费。
 
-## Redis 删除缓存算不算副作用
+## Redis 缓存淘汰与第三方支付调用的隔离策略
 
-算。
+### 删除 Redis 缓存
 
-更新商品：
+更新商品数据库后删除 Redis 缓存同样属于外部副作用。千万不要在事务刚执行完 `update` 就立刻删缓存——如果后续逻辑抛异常导致事务回滚，缓存已经被误删；更糟糕的是如果删完缓存后事务还没提交，并发读请求瞬间把旧数据又回填进了缓存。常规做法是把 `stringRedisTemplate.delete(...)` 放进 `afterCommit()` 回调并配合合理的缓存 TTL 兜底；对一致性要求极高的核心数据，甚至可以通过 Outbox 记录 `CACHE_INVALIDATE` 事件或监听 MySQL binlog（Canal）异步重试删除。
 
-```java
-@Transactional(rollbackFor = Exception.class)
-public void updateProduct(UpdateProductCommand command) {
-    productMapper.updateById(command.toDO());
+### 第三方支付等慢 HTTP 调用
 
-    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-        @Override
-        public void afterCommit() {
-            stringRedisTemplate.delete(ProductRedisKeys.detail(command.productId()));
-        }
-    });
-}
-```
+**绝对不要把调用支付宝、微信支付这类第三方 HTTP 接口包在数据库长事务里**。原因有三点：外部网络耗时动辄几百毫秒甚至数秒，会死死霸占数据库连接池和 InnoDB 行锁；支付请求一旦发出去就无法随数据库回滚；且网络超时后根本无法单靠返回值确定对方是否扣款成功。
 
-如果删除失败会短暂不一致。
+标准的工程拆法是**状态机 + 短事务 + 回调对账**：
 
-更可靠：
+1. 短事务一：本地创建支付单，状态置为 `INIT`，立即提交事务释放数据库连接。
+2. 事务外：发起第三方支付下单 HTTP 调用。
+3. 短事务二：根据明确响应将支付单条件更新为 `WAIT_PAY` 或 `FAIL`；若遇到超时未知状态，保持 `INIT` 交由异步查单任务或第三方异步回调幂等推进最终状态，夜间再跑对账单兜底。
 
-- outbox 记录 `CACHE_INVALIDATE` 事件。
-- 异步任务删除缓存。
-- 删除失败重试。
-- TTL 兜底。
+## 不同业务场景的方案选型
 
-## 第三方支付调用怎么放
+结合 [Spring 事务回滚规则](/notes/java-backend/transactional-rollback) 与 [Spring 事务传播行为](/notes/java-backend/transaction-propagation)，日常开发可以按业务容忍度直接对号入座：
 
-不要在长事务里调用支付。
-
-更合理：
-
-```text
-1. 本地创建支付单，状态 INIT
-2. 提交事务
-3. 调第三方支付下单
-4. 成功后更新支付单为 WAIT_PAY
-5. 失败后更新为 FAIL 或可重试
-```
-
-原因：
-
-- 支付接口慢，会长时间占数据库连接和锁。
-- 支付请求发出后不可随数据库事务回滚。
-- 支付回调才是最终状态来源之一。
-
-## 方案选择
-
-| 场景 | 推荐 |
+| 业务场景 | 推荐落地方案 |
 | --- | --- |
-| 普通缓存删除 | afterCommit + TTL |
-| 普通通知消息 | afterCommit 可接受 |
-| 订单创建事件 | outbox + MQ + 幂等 |
-| 支付状态变化 | 本地流水 + 回调幂等 + 对账 |
-| 关键库存扣减 | DB 条件更新 + MQ + 对账 |
-
-## 去空话检查
-
-- [ ] MQ、Redis、HTTP 不放在事务里假装可回滚。
-- [ ] 简单副作用放 `afterCommit`。
-- [ ] 关键事件使用 outbox 记录。
-- [ ] outbox 有状态、重试次数、下次重试时间。
-- [ ] 消费者用唯一键做幂等。
-- [ ] 第三方支付不包在长事务里。
-
-## 关联笔记
-
-- [Spring 事务回滚规则](/notes/java-backend/transactional-rollback)
-- [Spring 事务传播行为](/notes/java-backend/transaction-propagation)
-- [RabbitMQ 生产者可靠性](/notes/rabbitmq/producer-reliability)
-- [MQ 幂等](/notes/rabbitmq/message-idempotency)
+| 普通商品缓存淘汰 | `afterCommit` 删除缓存 + 合理 TTL 兜底 |
+| 允许极小概率丢失的非核心通知 | `afterCommit` 异步发 MQ / 短信 |
+| 订单创建、积分发放等核心异步事件 | 本地事务 + Outbox 消息表 + 消费端唯一键幂等 |
+| 第三方支付、退款等资金交互 | 短事务落 `INIT` 流水 + 事务外调用 + 回调幂等 + 定时对账 |
+| 高并发核心库存扣减 | 数据库条件更新 + 异步事件 + 定时核对 |

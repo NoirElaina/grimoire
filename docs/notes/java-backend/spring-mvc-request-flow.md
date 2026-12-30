@@ -5,214 +5,113 @@ sidebarTitle: Spring MVC 请求链路
 
 # Spring MVC 请求链路
 
-> 会写 Controller 不等于懂 Web 链路。排查 404、参数解析、拦截器、异常处理时，要知道请求经过哪些组件；源码题里则要能讲清 `DispatcherServlet.doDispatch` 和它背后的九大组件怎么协作。
+很多开发者平时写 `@RestController` 和 `@PostMapping` 非常熟练，但一旦线上遇到莫名其妙的 404、415、`LocalDateTime` 反序列化失败、拦截器没生效，或者 `@RestControllerAdvice` 没接住异常，排查起来就开始抓瞎。要彻底打通 Web 层的调试能力，必须把一条 HTTP 请求从进入 Tomcat 到写出 JSON 响应的完整链路、核心调度器 `DispatcherServlet.doDispatch()` 以及背后的九大策略组件装进脑子里。
 
-## 一条请求怎么走
+## 一条 HTTP 请求的完整旅程
 
-典型链路：
+Spring MVC 采用经典的**前端控制器（Front Controller）模式**：所有匹配的 HTTP 请求先汇入唯一的入口 `DispatcherServlet`，再由它协调各个专职组件完成路由、拦截、参数绑定、方法调用、序列化和异常兜底。
 
-```text
-浏览器 / 前端
-  -> Nginx
-  -> Tomcat
-  -> Filter
-  -> DispatcherServlet
-  -> HandlerMapping（找 handler + 拦截器链）
-  -> HandlerInterceptor.preHandle
-  -> HandlerAdapter
-  -> Controller
-  -> Service
-  -> 返回值处理 / HttpMessageConverter
-  -> ResponseBodyAdvice
-  -> HandlerInterceptor.postHandle / afterCompletion
-  -> Filter
-  -> 前端
-```
+<NoteFlow :steps="[
+  {
+    title: '1. 网关与 Servlet 容器过滤层',
+    tag: 'Nginx -> Tomcat -> Filter',
+    desc: '请求经反向代理到达 Tomcat，首先穿过 Servlet 规范的 Filter 责任链（处理编码、CORS、traceId、Spring Security 鉴权），此时尚未进入 Spring MVC。'
+  },
+  {
+    title: '2. 前端控制器路由查找',
+    tag: 'DispatcherServlet -> HandlerMapping',
+    desc: 'DispatcherServlet 调用 getHandler()，通过 RequestMappingHandlerMapping 匹配目标 Controller 方法，并组装出包含目标 Handler 和拦截器列表的 HandlerExecutionChain。'
+  },
+  {
+    title: '3. 拦截器前置放行',
+    tag: 'HandlerInterceptor.preHandle()',
+    desc: '按注册顺序正序执行拦截器的 preHandle()；任意一个返回 false 即中断流程，不进入 Controller。'
+  },
+  {
+    title: '4. 适配器调用 Controller',
+    tag: 'HandlerAdapter -> ArgumentResolver -> Controller -> Service',
+    desc: 'RequestMappingHandlerAdapter 借助 HandlerMethodArgumentResolver 与 HttpMessageConverter 完成参数解析与 JSON 反序列化，反射调用 Controller（触发 AOP 与 Service）。'
+  },
+  {
+    title: '5. 返回值序列化与增强',
+    tag: 'ReturnValueHandler -> ResponseBodyAdvice -> HttpMessageConverter',
+    desc: 'HandlerMethodReturnValueHandler 接管返回值，经过 ResponseBodyAdvice 统一包装，再由 Jackson HttpMessageConverter 序列化为 JSON 写入响应流。'
+  },
+  {
+    title: '6. 后置收尾与异常兜底',
+    tag: 'postHandle / HandlerExceptionResolver / afterCompletion / Filter',
+    desc: '逆序执行 postHandle；若链路抛出异常则交由 HandlerExceptionResolver（@RestControllerAdvice）处理；最终逆序回调 afterCompletion 清理资源并沿 Filter 链回弹返回客户端。'
+  }
+]" />
 
-核心记忆：
+## 心脏源码：`DispatcherServlet.doDispatch()` 与九大组件
 
-- `Filter` 属于 Servlet 容器层，在 `DispatcherServlet` 之外。
-- `DispatcherServlet` 是 Spring MVC 的入口（前端控制器模式）。
-- `HandlerMapping` 找 Controller 方法。
-- `HandlerAdapter` 调用 Controller 方法。
-- `HttpMessageConverter` 负责 JSON 读写。
-- `@ControllerAdvice` 处理异常和响应增强。
-
-## DispatcherServlet 与前端控制器
-
-Spring MVC 是前端控制器模式：所有匹配的请求先进入 `DispatcherServlet`，再由它统一分发到具体 Controller。
-
-你写的：
-
-```java
-@RestController
-@RequestMapping("/api/products")
-public class ProductController {
-
-    @GetMapping("/{productId}")
-    public ProductDetailVO detail(@PathVariable Long productId) {
-        return productService.getDetail(productId);
-    }
-}
-```
-
-实际是 MVC 帮你完成：
-
-```text
-请求路径 /api/products/10001
-  -> 找到 ProductController.detail
-  -> 解析 productId
-  -> 调用方法
-  -> 把返回值写成 JSON
-```
-
-## doDispatch：MVC 的心脏
-
-所有请求最终进入 `DispatcherServlet.doDispatch`，源码简化后：
+打开 `DispatcherServlet.doDispatch()`，整个调度骨架非常清晰：
 
 ```java
 protected void doDispatch(HttpServletRequest request, HttpServletResponse response) {
-    // 1. 找 handler（Controller 方法 + 拦截器链）
+    // 1. 查找目标 Handler 与拦截器链，找不到则触发 noHandlerFound（默认 404）
     HandlerExecutionChain mappedHandler = getHandler(request);
-    if (mappedHandler == null) { noHandlerFound(request, response); return; }  // -> 404
+    if (mappedHandler == null) { noHandlerFound(request, response); return; }
 
-    // 2. 找能调用该 handler 的适配器
+    // 2. 根据 Handler 类型找到对应的适配器（解耦不同风格的 Controller）
     HandlerAdapter ha = getHandlerAdapter(mappedHandler.getHandler());
 
-    // 3. 前置拦截器
+    // 3. 正序执行前置拦截器
     if (!mappedHandler.applyPreHandle(request, response)) return;
 
-    // 4. 真正调用 Controller 方法（参数解析 + 反射调用 + 返回值处理）
+    // 4. 真正执行目标方法（参数解析 + 校验 + 反射调用 + 返回值处理）
     ModelAndView mv = ha.handle(request, response, mappedHandler.getHandler());
 
-    // 5. 后置拦截器
+    // 5. 逆序执行后置拦截器（视图渲染前）
     mappedHandler.applyPostHandle(request, response, mv);
 
-    // 6. 渲染视图 / 异常处理 / afterCompletion
+    // 6. 统一处理视图渲染、异常解析与 afterCompletion 回调
     processDispatchResult(request, response, mappedHandler, mv, dispatchException);
 }
 ```
 
-记住这条主线：**getHandler → getHandlerAdapter → applyPreHandle → handle → applyPostHandle → processDispatchResult**。404、拦截器顺序、异常处理都能挂到这条线上。
+支撑这段调度代码的，是 `DispatcherServlet` 在初始化阶段（`initStrategies()`）装配好的九大策略组件，日常开发和排查最高频的是其中七类：
 
-## 九大组件
+| 核心组件 | 职责定位 | 现代 Spring Boot 主流实现 |
+| --- | --- | --- |
+| `HandlerMapping` | 将请求 URL、HTTP 方法、请求头映射到具体 Handler | `RequestMappingHandlerMapping` |
+| `HandlerAdapter` | 屏蔽不同 Handler 形态差异，负责实际调用 | `RequestMappingHandlerAdapter` |
+| `HandlerExceptionResolver` | 捕获处理 `doDispatch` 内部抛出的异常 | `ExceptionHandlerExceptionResolver` |
+| `ViewResolver` | 将逻辑视图名解析为物理视图（前后端分离项目极少用到） | `InternalResourceViewResolver` |
+| `MultipartResolver` | 解析 `multipart/form-data` 文件上传请求 | `StandardServletMultipartResolver` |
+| `LocaleResolver` | 解析客户端区域与语言设置（国际化） | `AcceptHeaderLocaleResolver` |
+| `ThemeResolver` / `RequestToViewNameTranslator` / `FlashMapManager` | 主题切换、默认视图名推断、重定向 Flash 属性传递 | 传统服务端渲染场景使用 |
 
-`DispatcherServlet` 启动时（`initStrategies`）初始化九类组件，常用的有：
+## 路由映射、参数解析与 `HttpMessageConverter`
 
-| 组件 | 作用 |
-| --- | --- |
-| `HandlerMapping` | URL → handler 映射 |
-| `HandlerAdapter` | 适配并调用不同类型的 handler |
-| `HandlerExceptionResolver` | 异常解析 |
-| `ViewResolver` | 视图名 → View |
-| `HandlerInterceptor` | 拦截器（挂在 HandlerExecutionChain 上） |
-| `MultipartResolver` | 文件上传解析 |
-| `LocaleResolver` | 国际化 |
+### `HandlerMapping` 与 404 排查
 
-`@RequestMapping` 的处理由 `RequestMappingHandlerMapping`（找方法）和 `RequestMappingHandlerAdapter`（调方法）这对组件负责，是现在的主流。
+容器启动时，`RequestMappingHandlerMapping` 会扫描所有 `@Controller` / `@RestController` 中的 `@RequestMapping` 注解，把路径模式、HTTP 方法、消耗/产出媒体类型封装成 `RequestMappingInfo` 注册进路由表。当请求命中失败进入 `noHandlerFound` 返回 404 时，按这六个点逐一核对通常一分钟就能定位：URL 拼写、HTTP 方法是否匹配、Controller 是否落在 `@ComponentScan` 扫描路径下、类与方法上的 `@RequestMapping` 拼接是否多/少斜杠、`server.servlet.context-path` 是否添加了统一前缀，以及 Nginx / API 网关是否做过路径重写（`rewrite`）。
 
-## HandlerMapping 与 404
+### `HandlerMethodArgumentResolver` 参数解析链
 
-`RequestMappingHandlerMapping` 在启动时扫描所有 `@RequestMapping`，把 URL pattern + 请求方法等封装成 `RequestMappingInfo`，注册成映射表。请求来时按这张表匹配。
+进入 `RequestMappingHandlerAdapter.handle()` 后，框架会遍历内置的 `HandlerMethodArgumentResolver` 列表，为 Controller 方法的每一个参数寻找 `supportsParameter()` 返回 `true` 的解析器：
 
-匹配不到就 `noHandlerFound`，默认返回 404。常见 404 排查：
+| 参数注解 | 底层解析器 | 数据来源 |
+| --- | --- | --- |
+| `@PathVariable` | `PathVariableMethodArgumentResolver` | URL 路径模板变量（如 `/products/{id}`） |
+| `@RequestParam` | `RequestParamMethodArgumentResolver` | Query 查询串或 Form 表单字段 |
+| `@RequestBody` | `RequestResponseBodyMethodProcessor` | HTTP 请求体（JSON/XML） |
+| `@RequestHeader` | `RequestHeaderMethodArgumentResolver` | HTTP 请求头（如 `Authorization`） |
+| `@CookieValue` | `ServletCookieValueMethodArgumentResolver` | 请求携带的 Cookie |
 
-```text
-1. URL 是否写错
-2. HTTP 方法是否写错
-3. Controller 是否被 Spring 扫描到
-4. 类上和方法上的 @RequestMapping 是否拼对
-5. context-path 是否影响路径
-6. 网关 / Nginx 是否改写路径
-```
+写接口入参时要避开几个经典低级坑：不要在 `GET` 请求里强塞 `@RequestBody`（大量网关、代理和前端库会直接丢弃 GET body）；JSON 字段名和 DTO 字段名大小写要对齐；发 JSON 时前端必须带 `Content-Type: application/json`；非必传数字参数尽量用包装类型（`Integer`/`Long`）而不是基本类型（`int`/`long`），防止缺参时直接绑定报错。
 
-例子：
+### `HttpMessageConverter` 序列化引擎
 
-```yaml
-server:
-  servlet:
-    context-path: /flashmart
-```
+`@RequestBody` 的反序列化与 `@ResponseBody`（`@RestController` 默认组合了 `@ResponseBody`）的序列化，都不是 Controller 自己干的，而是委托给了 `HttpMessageConverter` 链。JSON 场景下核心实现是 `MappingJackson2HttpMessageConverter`（底层驱动 Jackson `ObjectMapper`），它根据请求头 `Content-Type`、响应期望头 `Accept` 以及 Java 方法的入参/返回类型挑选合适的转换器。
 
-实际访问路径会变成：
+因此，但凡遇到 `LocalDateTime` 格式错乱、前端传字符串后端数字字段解析失败、枚举反序列化异常、对象双向关联导致 JSON 循环引用死循环，根因全在 Jackson `ObjectMapper` 配置上。应当在 `application.yml`（如设置 `spring.jackson.time-zone: Asia/Shanghai` 和 `date-format`）或全局 `Jackson2ObjectMapperBuilderCustomizer` 中统一收口，切忌在每个 Controller 里手工格式化日期。
 
-```text
-/flashmart/api/products/10001
-```
+## 返回值增强、拦截器与异常处理边界
 
-## 参数解析
-
-`HandlerAdapter.handle` 内部用 `HandlerMethodArgumentResolver` 链解析每个参数：拿到方法参数 → 遍历解析器列表 → 找到 `supportsParameter` 返回 true 的来解析。
-
-常见参数位置：
-
-| 注解 | 解析器 | 来源 | 例子 |
-| --- | --- | --- | --- |
-| `@PathVariable` | `PathVariableMethodArgumentResolver` | 路径变量 | `/products/{id}` |
-| `@RequestParam` | `RequestParamMethodArgumentResolver` | query/form | `?page=1` |
-| `@RequestBody` | `RequestResponseBodyMethodProcessor` | JSON body | POST JSON |
-| `@RequestHeader` | `RequestHeaderMethodArgumentResolver` | 请求头 | `Authorization` |
-| `@CookieValue` | `ServletCookieValueMethodArgumentResolver` | Cookie | `SESSION` |
-
-示例：
-
-```java
-@PostMapping
-public ApiResult<Long> create(@Valid @RequestBody CreateProductRequest request,
-                              @RequestHeader("X-User-Id") Long userId) {
-    Long productId = productService.create(userId, request);
-    return ApiResult.success(productId);
-}
-```
-
-常见错误：
-
-- GET 请求里写 `@RequestBody`，前端或网关不一定稳定支持。
-- JSON 字段名和 DTO 字段名不一致。
-- `Content-Type` 没有写 `application/json`。
-- 基本类型参数没传，导致绑定失败（建议用包装类型 + 校验）。
-
-## HttpMessageConverter
-
-`@RequestBody` / `@ResponseBody` 的 JSON 转换不是 Controller 自己做的，而是 `HttpMessageConverter`（JSON 场景下是 `MappingJackson2HttpMessageConverter`，内部用 `ObjectMapper`）。
-
-流程：
-
-```text
-JSON body -> ObjectMapper -> Request DTO
-Response VO -> ObjectMapper -> JSON response
-```
-
-它根据请求的 `Content-Type`、`Accept` 以及方法参数 / 返回类型，决定用哪个 converter。所以这些问题一般和它有关：
-
-- `LocalDateTime` 格式不对。
-- 枚举入参解析失败。
-- 前端传字符串，后端字段是数字。
-- 返回对象循环引用。
-- 接口返回乱码或不是 JSON。
-
-项目里通常要统一 Jackson 配置：
-
-```yaml
-spring:
-  jackson:
-    time-zone: Asia/Shanghai
-    date-format: yyyy-MM-dd HH:mm:ss
-```
-
-更复杂的规则放配置类，不要每个 Controller 手动格式化。
-
-## 返回值处理与 ResponseBodyAdvice
-
-返回值由 `HandlerMethodReturnValueHandler` 处理。`@ResponseBody` / `@RestController` 的返回值走 `RequestResponseBodyMethodProcessor`，再交给 `HttpMessageConverter` 写成 JSON。
-
-`@RestController` 等价于 `@Controller + @ResponseBody`。返回对象时：
-
-```java
-return ApiResult.success(productDetail);
-```
-
-统一响应包装可以实现 `ResponseBodyAdvice`，在写出 body 前统一套 `ApiResult`：
+方法执行完毕后，返回值交给 `HandlerMethodReturnValueHandler` 处理。如果想在所有接口写出 JSON 之前自动套一层统一的 `ApiResult`，可以实现 `ResponseBodyAdvice<Object>` 并标注 `@RestControllerAdvice`：
 
 ```java
 @RestControllerAdvice
@@ -220,127 +119,34 @@ public class ApiResponseAdvice implements ResponseBodyAdvice<Object> {
 
     @Override
     public boolean supports(MethodParameter returnType, Class converterType) {
-        return true;   // 可按包名 / 注解过滤
+        return true; // 生产中可按包路径或自定义 @RawResponse 注解精确过滤
     }
 
     @Override
-    public Object beforeBodyWrite(Object body, ...) {
+    public Object beforeBodyWrite(Object body, MethodParameter returnType, MediaType contentType,
+                                  Class converterType, ServerHttpRequest request, ServerHttpResponse response) {
         if (body instanceof ApiResult) return body;
         return ApiResult.success(body);
     }
 }
 ```
 
-文件下载、SSE、第三方回调不要套统一 JSON：
+但务必注意**文件下载（`ResponseEntity<Resource>`）、SSE 流式推送和第三方平台回调**绝不能被强行包成 `ApiResult`，否则会直接破坏二进制流或外部协议格式。
 
-```java
-@GetMapping("/export")
-public ResponseEntity<Resource> export() {
-    return ResponseEntity.ok()
-        .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=orders.xlsx")
-        .body(resource);
-}
-```
+在横切拦截与异常捕获方面，必须划清 **`Filter` 与 `Interceptor` / `@RestControllerAdvice` 的内外边界**（深度对比见 [过滤器与拦截器](/notes/java-backend/filter-interceptor)）：`Filter` 运行在 Servlet 容器层、`DispatcherServlet` 之外，适合尽早注入 `traceId`、处理 CORS 和安全过滤；`Interceptor` 运行在 `doDispatch()` 内部，能直接拿到 `HandlerMethod` 读取方法注解，适合做上下文补充和接口统计。多个拦截器的 `preHandle` 正序执行、`postHandle` 与 `afterCompletion` 逆序执行，且只要某个 `preHandle` 返回过 `true`，即便后续抛出异常，它的 `afterCompletion` 也保证会被回调。
 
-## Filter 和 Interceptor 的区别
+同样地，`@RestControllerAdvice` 背后的 `ExceptionHandlerExceptionResolver` 是在 `doDispatch()` 的 `processDispatchResult` 阶段生效的，因此**它只能捕获进入 `DispatcherServlet` 之后的异常**。如果 `Filter` 里抛了异常，`@RestControllerAdvice` 根本接不住，必须由 Filter 自己写出错误响应或交给容器的 `/error` 端点兜底。
 
-位置：
+## 常见 HTTP 状态码快速定位表
 
-```text
-Filter -> DispatcherServlet -> Interceptor -> Controller
-```
+线上联调遇到非 200 状态码，直接按链路倒推定位：
 
-| 对比 | Filter | Interceptor |
-| --- | --- | --- |
-| 属于 | Servlet 规范 | Spring MVC |
-| 是否被 Spring 管理 | 不一定 | 是 Spring Bean |
-| 能否拿到 Handler 方法 | 不方便 | 可以拿到 HandlerMethod |
-| 执行点 | 在 DispatcherServlet 之外 | 在 doDispatch 内部 |
-| 常见用途 | 跨域、压缩、traceId、改写原始请求 | 登录校验、权限、接口耗时 |
-
-- traceId 用 Filter，因为要**尽早**进入日志上下文。
-- 登录鉴权用 Interceptor，因为能结合路径和 HandlerMethod 判断（比如读方法上的权限注解）。
-
-拦截器三个回调：`preHandle`（Controller 前）、`postHandle`（Controller 后、渲染前）、`afterCompletion`（整个完成后，含异常）。多个拦截器时，`preHandle` 正序执行，`postHandle` / `afterCompletion` 逆序执行；只要某个 `preHandle` 返回过 true，它的 `afterCompletion` 就一定会被回调（适合做资源清理）。
-
-## 异常处理
-
-`processDispatchResult` 里如果有异常，交给 `HandlerExceptionResolver` 链处理。Spring Boot 默认装了 `ExceptionHandlerExceptionResolver`，它就是让 `@ExceptionHandler` / `@RestControllerAdvice` 生效的组件：
-
-```java
-@RestControllerAdvice
-public class GlobalExceptionHandler {
-
-    @ExceptionHandler(BizException.class)
-    public ApiResult<Void> handleBizException(BizException ex) {
-        return ApiResult.fail(ex.getCode(), ex.getMessage());
-    }
-
-    @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ApiResult<Void> handleValidationException(MethodArgumentNotValidException ex) {
-        String message = ex.getBindingResult().getFieldErrors().stream()
-            .findFirst()
-            .map(FieldError::getDefaultMessage)
-            .orElse("参数错误");
-        return ApiResult.fail("PARAM_ERROR", message);
-    }
-}
-```
-
-注意：
-
-- 不要在 Controller 里到处 `try-catch`。
-- 业务异常和系统异常要区分。
-- 参数校验异常要给前端明确字段问题。
-- `@RestControllerAdvice` 处理的是**进入 DispatcherServlet 之后**的异常；Filter 层抛的异常它管不到，需要 Filter 自己处理或交给容器的 error page。
-- 第三方回调、文件下载、SSE 不一定适合统一包装。
-
-## 状态码怎么定位
-
-| 码 | 方向 |
+| HTTP 状态码 | 发生环节与高频排查方向 |
 | --- | --- |
-| 404 | URL / 方法 / context-path / Controller 扫描 / 网关路径 |
-| 400 | 参数绑定失败 / JSON 格式错误 / 校验失败 |
-| 415 | `Content-Type` 不支持，例如应该传 `application/json` |
-| 405 | URL 对，但 HTTP 方法错，例如接口只支持 POST |
-| 500 | 业务异常没处理 / 空指针 / 数据库错误 / 第三方调用失败 |
+| **404 Not Found** | `HandlerMapping` 未命中：检查 URL、HTTP 方法、Controller 扫描、`context-path`、Nginx 路由重写 |
+| **400 Bad Request** | 参数绑定或校验失败：检查 JSON 语法、字段类型不匹配、`@Valid` 校验未通过、必传 `@RequestParam` 缺失 |
+| **405 Method Not Allowed** | URL 路径匹配成功，但 HTTP 方法不对（例如接口是 `@PostMapping`，前端发了 `GET`） |
+| **415 Unsupported Media Type** | `HttpMessageConverter` 无法匹配请求 `Content-Type`（常见于漏传 `application/json`） |
+| **500 Internal Server Error** | 服务端未捕获异常：查看业务空指针、SQL 报错、下游超时或全局异常处理器遗漏 |
 
-## 一条接口的最小结构
-
-```java
-@RestController
-@RequestMapping("/api/orders")
-public class OrderController {
-
-    private final OrderService orderService;
-
-    public OrderController(OrderService orderService) {
-        this.orderService = orderService;
-    }
-
-    @PostMapping
-    public ApiResult<Long> create(@Valid @RequestBody CreateOrderRequest request,
-                                  @RequestHeader("X-User-Id") Long userId) {
-        Long orderId = orderService.create(userId, request);
-        return ApiResult.success(orderId);
-    }
-}
-```
-
-Controller 只做：接收参数、参数校验入口、调用 Service、返回结果。不要在 Controller 里写事务、查库、拼复杂业务规则。
-
-## 去空话检查
-
-- [ ] 能说出 doDispatch 主线：getHandler → getHandlerAdapter → preHandle → handle → postHandle → processDispatchResult。
-- [ ] 知道 RequestMappingHandlerMapping / Adapter 这对组件负责找方法和调方法。
-- [ ] 知道参数解析靠 HandlerMethodArgumentResolver，JSON 靠 HttpMessageConverter。
-- [ ] 知道统一响应用 ResponseBodyAdvice，统一异常用 @RestControllerAdvice + ExceptionHandlerExceptionResolver。
-- [ ] 能区分 Filter 与 Interceptor 的位置和能力，知道拦截器回调顺序。
-- [ ] 404 / 400 / 415 / 405 / 500 能按链路定位。
-- [ ] Controller 不写复杂业务；下载、SSE、回调不盲目套统一响应。
-
-## 参考
-
-- [Spring Web MVC DispatcherServlet](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet.html)
-- [Spring MVC Special Bean Types](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-servlet/special-bean-types.html)
-- [Spring MVC Annotated Controllers](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller.html)
+最后牢记一条分层铁律：Controller 的全部职责就是“接参数、触发 `@Valid` 校验、调 Service、返回结果”。不要在 Controller 里开事务、直接调 Mapper 查库、堆砌 `try-catch` 或拼装复杂状态机。

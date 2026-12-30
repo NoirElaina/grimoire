@@ -5,280 +5,127 @@ sidebarTitle: 事务隔离与 MVCC
 
 # MySQL 事务隔离与 MVCC
 
-事务不是 `@Transactional` 的语法问题。
+事务从来不是贴一个 `@Transactional` 注解就能高枕无忧的语法问题。它本质上解决两件事：**一组 SQL 要么全部生效、要么全部撤销；多个事务并发执行时，彼此看到的数据要尽可能像串行执行一样合理，同时又不能把并发性能锁死**。
 
-事务解决的是：
+在 MySQL InnoDB 存储引擎里，把这套机制吃透只需要顺着三条线：**ACID 的底层日志支撑 -> 隔离级别与并发异常 -> MVCC（隐藏列 + Undo Log + ReadView）与快照读/当前读的分界**。
 
-```text
-多个 SQL 要么一起成功，要么一起失败；
-并发执行时，还要尽量看起来像一个正确的顺序。
-```
+## ACID 不是口号，背后各有底层支柱
 
-MySQL InnoDB 的事务核心要理解三块：
+| 特性 | 含义 | 工程场景 | InnoDB 底层实现机制 |
+| --- | --- | --- | --- |
+| **Atomicity（原子性）** | 事务内操作要么全成功，要么全回滚 | 创建订单、写明细、扣库存必须同生共死 | 依靠 **Undo Log（回滚日志）** 记录修改前镜像，回滚时按逆序恢复 |
+| **Durability（持久性）** | 一旦 `COMMIT` 成功，即使宕机数据也不丢 | 支付成功提交后机器断电，重启后订单仍为已支付 | 依靠 **Redo Log（重做日志）** + WAL 预写日志机制（配合双写缓冲与 Binlog 两阶段提交） |
+| **Isolation（隔离性）** | 并发事务之间不能互相干扰 | A 事务未提交的扣款，B 事务不能提前读到 | 依靠 **MVCC（无锁读隔离）** + **行锁/间隙锁（写隔离）** |
+| **Consistency（一致性）** | 事务前后数据始终满足业务与数据库约束 | 转账前后双方总余额守恒 | 终极目标：由原子性、隔离性、持久性 + 唯一/非空约束 + 应用层业务校验共同保证 |
 
-- ACID。
-- 隔离级别。
-- MVCC + 锁。
+写任何一段事务代码前，先问自己四个问题：哪些 SQL 必须原子提交、哪些约束必须交给数据库兜底、并发下允许读到什么版本、提交后如何保证可恢复。
 
-## ACID
+## 五类并发异常与四种隔离级别
 
-| 特性 | 含义 | 工程例子 |
-| --- | --- | --- |
-| Atomicity 原子性 | 一个事务内的操作要么都成功，要么都回滚 | 创建订单、扣库存、写明细必须一起成败 |
-| Consistency 一致性 | 事务前后数据满足约束 | 转账前后总金额不凭空变化 |
-| Isolation 隔离性 | 并发事务之间不能随便互相干扰 | A 事务未提交的数据 B 不能乱读 |
-| Durability 持久性 | 提交后数据不能因为普通故障丢失 | commit 后宕机恢复仍能看到数据 |
+并发事务如果不加隔离，会依次冒出五种经典异常：
 
-ACID 不是口号。
-
-业务写事务时要问：
-
-```text
-哪些 SQL 必须原子提交？
-哪些约束必须由数据库保证？
-并发时允许看到什么？
-提交后如何保证可恢复？
-```
-
-## 并发异常
-
-| 异常 | 含义 |
+| 并发异常 | 表现 |
 | --- | --- |
-| 脏读 | 读到别人未提交的数据 |
-| 不可重复读 | 同一事务内两次读同一行，结果不同 |
-| 幻读 | 同一事务内两次按条件查询，出现新增或消失的行 |
-| 丢失更新 | 两个事务基于旧值更新，后提交覆盖先提交 |
-| 写偏斜 | 两个事务各自读到满足条件，然后分别写不同数据，最终破坏约束 |
+| **脏读（Dirty Read）** | 读到了其他事务**尚未提交**的数据，对方一旦回滚，你读到的就是空气 |
+| **不可重复读（Non-Repeatable Read）** | 同一事务内两次读同一行，期间被别的事务 `UPDATE` 并提交，两次读到不同值 |
+| **幻读（Phantom Read）** | 同一事务内按相同范围条件查两次，期间被别的事务 `INSERT` / `DELETE` 并提交，结果集多出或少了“幻影行” |
+| **丢失更新（Lost Update）** | 两个事务都读到旧值 `100`，各自在内存算完后写回，后提交的覆盖了先提交的修改 |
+| **写偏斜（Write Skew）** | 两个事务各自读到满足全局约束的条件，随后分别修改不同的行并提交，合起来破坏了全局约束 |
 
-隔离级别就是在性能和异常控制之间取舍。
+SQL 标准定义了四个隔离级别，在**数据一致性**和**并发吞吐量**之间做阶梯式权衡：
 
-## MySQL 隔离级别
-
-InnoDB 支持四个隔离级别：
-
-| 隔离级别 | 脏读 | 不可重复读 | 幻读 | 常见用途 |
+| 隔离级别 | 脏读 | 不可重复读 | 幻读 | 工程定位 |
 | --- | --- | --- | --- | --- |
-| `READ UNCOMMITTED` | 可能 | 可能 | 可能 | 几乎不用 |
-| `READ COMMITTED` | 避免 | 可能 | 可能 | 高并发读写、减少锁冲突 |
-| `REPEATABLE READ` | 避免 | 避免 | InnoDB 配合 next-key lock 处理很多场景 | MySQL 默认，核心业务常用 |
-| `SERIALIZABLE` | 避免 | 避免 | 避免 | 特殊强一致、排查并发问题 |
+| `READ UNCOMMITTED` | 可能 | 可能 | 可能 | 几乎不在业务系统使用 |
+| `READ COMMITTED`（RC） | 避免 | 可能 | 可能 | 互联网高并发读写常用，锁范围小（基本无间隙锁） |
+| `REPEATABLE READ`（RR） | 避免 | 避免 | InnoDB 靠 MVCC（快照读）+ Next-Key Lock（当前读）解决绝大多数场景 | **MySQL InnoDB 默认级别**，核心交易常用 |
+| `SERIALIZABLE` | 避免 | 避免 | 避免 | 普通 `SELECT` 也会自动加共享锁，并发最差，仅特殊强一致或排查时使用 |
 
-MySQL InnoDB 默认：
+查看当前 MySQL 实例的隔离级别：
 
 ```sql
 SELECT @@transaction_isolation;
--- REPEATABLE-READ
+-- 默认返回 REPEATABLE-READ
 ```
 
-## READ COMMITTED
+## MVCC 底层揭秘：读写为什么能互不阻塞
 
-特点：
+如果每次读都要加共享锁、写要加排他锁，数据库在读写混合的高并发下根本跑不动。InnoDB 引入了 **MVCC（Multi-Version Concurrency Control，多版本并发控制）**，核心思想非常优雅：**写操作不直接抹掉旧数据，而是生成带事务编号的新版本并把旧版本串进回滚日志；普通读操作不需要加锁，只需拿着自己的“时间快照”去挑出对自己可见的那个历史版本**。
 
-```text
-每次普通 SELECT 都生成新的 ReadView。
-```
+整套 MVCC 机制由三个零件严密咬合：**行记录隐藏字段、Undo Log 版本链、ReadView 可见性视图**。
 
-所以一个事务内两次读同一行，可能看到别的事务刚提交的新版本。
+### 1. InnoDB 行记录里的三个隐藏字段
 
-适合：
+聚簇索引的每一行数据里，除了你定义的业务列，InnoDB 还会悄悄塞进两到三个隐藏列：
 
-- 普通后台系统。
-- 对重复读要求不强。
-- 希望减少 gap lock 影响。
-- 高并发更新下希望减少锁冲突。
+| 隐藏列 | 字节长度 | 底层作用 |
+| --- | --- | --- |
+| `DB_TRX_ID`（`trx_id`） | 6 字节 | 最近一次插入或修改该行的事务 ID（全局单调递增） |
+| `DB_ROLL_PTR`（`roll_pointer`） | 7 字节 | 回滚指针，指向这条记录上一个历史版本所在的 **Undo Log** 地址 |
+| `DB_ROW_ID`（`row_id`） | 6 字节 | 仅当表没有显式定义主键和非空唯一索引时自动生成的隐藏自增主键 |
 
-风险：
+### 2. Undo Log 版本链
 
-- 同一事务内多次查询结果可能不同。
-- 业务不能假设“第一次读到的值一直不变”。
+每次事务修改一行数据时，InnoDB 都会先把修改前的旧值写进 Undo Log，然后更新当前行的业务字段、把 `DB_TRX_ID` 改成自己的事务 ID、并把 `DB_ROLL_PTR` 指向刚刚写好的 Undo Log 记录。多次更新后，同一行数据的历史版本就顺着 `roll_pointer` 串成了一条单向链表：
 
-## REPEATABLE READ
+<NoteFlow :steps="[
+  { title: '聚簇索引当前行（最新版本）', desc: 'balance = 300 | DB_TRX_ID = 100 | DB_ROLL_PTR -> 指向旧版本' },
+  { title: 'Undo Log 旧版本 1', desc: 'balance = 200 | DB_TRX_ID = 90 | DB_ROLL_PTR -> 指向更旧版本' },
+  { title: 'Undo Log 旧版本 2', desc: 'balance = 100 | DB_TRX_ID = 80 | DB_ROLL_PTR -> NULL（最早版本）' }
+]" />
 
-特点：
+### 3. `ReadView` 结构体与可见性判定算法
 
-```text
-同一个事务中第一次一致性读生成 ReadView；
-后续普通 SELECT 复用这个 ReadView。
-```
+当事务发起普通 `SELECT`（快照读）时，InnoDB 会生成一个 **`ReadView`** 对象（相当于给当前系统里的所有事务拍了一张快照），它内部保存了四个核心属性：
 
-所以同一事务内多次普通查询看到同一个快照。
+- **`m_ids`**：生成 `ReadView` 这一瞬间，系统里所有**尚未提交的活跃读写事务 ID 列表**。
+- **`min_trx_id`**：`m_ids` 中的最小值（即当前最老的活跃事务 ID）。
+- **`max_trx_id`**：生成 `ReadView` 时，InnoDB 准备分配给**下一个新事务的 ID**（注意不是 `m_ids` 的最大值，而是全局事务 ID 分配器的高水位线）。
+- **`creator_trx_id`**：创建这个 `ReadView` 的当前事务自己的 ID（只读事务在未修改数据前为 `0`）。
 
-适合：
+拿这条 `ReadView` 去读一行数据时，InnoDB 会取出当前版本的 `trx_id`，严格按四步规则判断它对当前事务是否可见：
 
-- MySQL 默认。
-- 核心交易。
-- 需要同一事务内读结果稳定。
-- 配合行锁、唯一索引、条件更新控制并发。
+1. **`trx_id == creator_trx_id`**：这条记录是当前事务自己改的 -> **可见**。
+2. **`trx_id < min_trx_id`**：修改该版本的事务在生成 `ReadView` 之前就已经提交了 -> **可见**。
+3. **`trx_id >= max_trx_id`**：修改该版本的事务是在生成 `ReadView` 之后才开启的 -> **不可见**。
+4. **`min_trx_id <= trx_id < max_trx_id`**：查一下 `trx_id` 是否在活跃列表 `m_ids` 里：
+   - **在 `m_ids` 中**：说明生成 `ReadView` 时那个事务还没提交 -> **不可见**。
+   - **不在 `m_ids` 中**：说明那个事务在生成 `ReadView` 前已经提交了 -> **可见**。
 
-注意：
+如果当前版本不可见，InnoDB 就顺着 `DB_ROLL_PTR` 指针跳到 Undo Log 里的上一个旧版本，重复上述四步判断，直到找到第一个可见版本，或者走到链表尽头说明该行对当前事务不存在。
 
-`REPEATABLE READ` 下普通快照读和当前读不是一回事。
+## RC 和 RR 的本质差别：只在 `ReadView` 的生成时机
+
+很多人觉得 `READ COMMITTED` 和 `REPEATABLE READ` 底层实现完全不同，其实在 InnoDB 里，**两者用的是完全同一套 MVCC 代码，唯一区别就是什么时候创建 `ReadView`**：
+
+- **`READ COMMITTED`（读已提交）**：**每一次**执行普通 `SELECT` 时，都会重新生成一个最新的 `ReadView`。
+- **`REPEATABLE READ`（可重复读）**：只在当前事务**第一次**执行普通 `SELECT` 时生成一个 `ReadView`，之后整个事务期间的普通 `SELECT` 全部复用这一张 `ReadView`。
+
+对照下面这个并发时间线就能一眼看透：
+
+<NoteFlow :steps="[
+  { title: '1. T1 开启事务并首次读取', desc: 'T1 执行 SELECT balance FROM account WHERE id = 1，读到 balance = 100（此时生成 ReadView）。' },
+  { title: '2. T2 修改并提交', desc: 'T2 执行 UPDATE account SET balance = 200 WHERE id = 1 并 COMMIT 提交。' },
+  { title: '3. T1 再次执行普通 SELECT', desc: 'RC 模式下生成新 ReadView，T2 已不在 m_ids 中 -> 读到 200；RR 模式下复用旧 ReadView，T2 >= max_trx_id 不可见，顺 Undo Log 找到旧版 -> 仍读到 100。' },
+  { title: '4. 若 T1 改为执行当前读', desc: 'T1 执行 SELECT * FROM account WHERE id = 1 FOR UPDATE -> 绕过 ReadView，直接读取最新已提交版本 200 并加排他锁。' }
+]" />
+
+## 快照读 vs 当前读：并发控制的分水岭
+
+在 `REPEATABLE READ` 下，必须时刻分清你写的 SQL 是快照读还是当前读：
+
+- **快照读（Snapshot Read）**：普通的 `SELECT * FROM account WHERE id = 1;`。不加锁、走 MVCC、读的是 `ReadView` 里的历史快照版本。
+- **当前读（Current Read）**：以下五类语句全部属于当前读，**永远绕过快照去读最新已提交版本，并对扫描到的索引记录加锁**：
 
 ```sql
--- 快照读：走 MVCC
-SELECT * FROM account WHERE id = 1;
-
--- 当前读：读最新已提交版本，并加锁
-SELECT * FROM account WHERE id = 1 FOR UPDATE;
-```
-
-## SERIALIZABLE
-
-特点：
-
-```text
-把并发事务尽量串行化。
-```
-
-一致性强，但并发性能差。
-
-适合：
-
-- 特殊强一致场景。
-- XA / 分布式事务特殊场景。
-- 排查并发问题。
-
-普通业务不要轻易全局改成 `SERIALIZABLE`。
-
-## MVCC 是什么
-
-MVCC 是 Multi-Version Concurrency Control，多版本并发控制。
-
-核心思想：
-
-```text
-写操作创建新版本。
-读操作根据事务视图选择可见版本。
-读写尽量不互相阻塞。
-```
-
-InnoDB 通过这些东西实现 MVCC：
-
-- 隐藏字段。
-- undo log。
-- ReadView。
-
-## 隐藏字段
-
-InnoDB 行记录里有隐藏信息，常用来理解 MVCC：
-
-| 字段 | 含义 |
-| --- | --- |
-| `trx_id` | 最近一次修改该行的事务 id |
-| `roll_pointer` | 指向 undo log 中旧版本 |
-| `row_id` | 没有主键时生成的隐藏行 id |
-
-更新一行时，不是简单覆盖后旧值消失。
-
-旧版本会通过 undo log 串起来。
-
-```text
-当前版本 trx_id=100
-  -> undo 旧版本 trx_id=90
-    -> undo 更旧版本 trx_id=80
-```
-
-## ReadView
-
-ReadView 可以理解为一次快照读的可见性规则。
-
-它记录：
-
-- 当前活跃事务列表。
-- 最小活跃事务 id。
-- 下一个将要分配的事务 id。
-- 当前事务 id。
-
-判断某个版本是否可见时，大致看：
-
-```text
-这个版本是不是当前事务自己改的？
-这个版本对应的事务是否已经提交？
-这个版本是否属于快照创建之后才出现的事务？
-```
-
-如果当前版本不可见，就沿着 undo log 找旧版本。
-
-直到找到可见版本，或者找不到。
-
-## RC 和 RR 下 MVCC 的差别
-
-关键差别：
-
-```text
-READ COMMITTED：每次 SELECT 都创建新的 ReadView。
-REPEATABLE READ：一个事务内第一次 SELECT 创建 ReadView，后续复用。
-```
-
-示例：
-
-```text
-T1 开启事务
-T1 SELECT balance = 100
-
-T2 UPDATE balance = 200
-T2 COMMIT
-
-T1 再次 SELECT
-```
-
-在 `READ COMMITTED`：
-
-```text
-T1 第二次 SELECT 看到 200。
-```
-
-在 `REPEATABLE READ`：
-
-```text
-T1 第二次普通 SELECT 仍看到 100。
-```
-
-但如果 T1 执行当前读：
-
-```sql
-SELECT * FROM account WHERE id = 1 FOR UPDATE;
-```
-
-它会读取当前最新已提交版本，并加锁。
-
-## 快照读和当前读
-
-### 快照读
-
-普通 `SELECT`：
-
-```sql
-SELECT * FROM account WHERE id = 1;
-```
-
-特点：
-
-- 不加锁。
-- 走 MVCC。
-- 读事务可见版本。
-
-### 当前读
-
-这些是当前读：
-
-```sql
-SELECT * FROM account WHERE id = 1 FOR UPDATE;
-SELECT * FROM account WHERE id = 1 LOCK IN SHARE MODE;
+SELECT * FROM account WHERE id = 1 FOR UPDATE;          -- 加排他锁（X Lock）
+SELECT * FROM account WHERE id = 1 LOCK IN SHARE MODE;  -- 加共享锁（S Lock，MySQL 8 推荐写作 FOR SHARE）
 UPDATE account SET balance = balance - 100 WHERE id = 1;
 DELETE FROM account WHERE id = 1;
 INSERT INTO account ...;
 ```
 
-特点：
-
-- 读取最新已提交版本。
-- 需要加锁。
-- 用于写入或写前检查。
-
-业务并发控制不能只靠快照读。
-
-例如扣款必须：
+正因为普通 `SELECT` 读的可能是旧快照，**高并发资金扣款、库存扣减绝不能依赖“先快照读判断余额，再在 Java 里算完写回”**，必须直接用当前读形态的条件更新在数据库原子完成：
 
 ```sql
 UPDATE account
@@ -287,67 +134,18 @@ WHERE id = 1
   AND balance >= 100;
 ```
 
-用条件更新让数据库保证原子判断和修改。
+## 隔离级别选型与三个常见认知误区
 
-## 不同隔离级别怎么选
-
-| 场景 | 建议 |
+| 业务场景 | 选型与落地建议 |
 | --- | --- |
-| 普通查询系统 | `READ COMMITTED` 或默认 `REPEATABLE READ` 都可，按团队统一 |
-| 核心交易写入 | 默认 `REPEATABLE READ`，配合行锁、唯一索引、条件更新 |
-| 报表批量读取 | 可以考虑 `READ COMMITTED`，减少长事务快照和 undo 压力 |
-| 高并发更新 | 重点不是盲目升隔离级别，而是缩短事务、条件更新、避免大范围锁 |
-| 需要严格串行 | 小范围使用 `SERIALIZABLE` 或显式锁，不建议全局 |
+| 普通查询与管理后台 | `READ COMMITTED` 或默认 `REPEATABLE READ` 均可，团队统一即可 |
+| 核心交易写入 | 保持默认 `REPEATABLE READ`，配合行锁、唯一索引与条件更新 |
+| 报表批量长查询 | 可在会话级使用 `READ COMMITTED`（甚至只读从库），避免长事务快照拖住 Undo Log 清理 |
+| 高并发热点更新 | 不要盲目升级隔离级别；核心是缩短事务、用条件更新、避开无索引导致的间隙锁膨胀 |
+| 极少数严格串行需求 | 局部用 `SERIALIZABLE` 或显式 `FOR UPDATE`，绝不全局开启 `SERIALIZABLE` |
 
-## 常见误区
+最后扫清三个最容易害人写坏代码的误区：
 
-### 误区 1：RR 就不会有并发问题
-
-`REPEATABLE READ` 只是隔离级别。
-
-余额扣减、库存扣减仍要靠：
-
-- 条件更新。
-- 唯一约束。
-- 行锁。
-- 版本号。
-- 幂等表。
-
-### 误区 2：MVCC 不需要锁
-
-MVCC 主要优化读。
-
-写写冲突仍需要锁。
-
-当前读也需要锁。
-
-### 误区 3：事务越大越安全
-
-事务越大：
-
-- 锁持有越久。
-- undo log 压力越大。
-- 死锁概率越高。
-- 连接占用越久。
-
-事务边界要小。
-
-外部 RPC、MQ 发送、文件上传不要放在数据库事务里。
-
-## 工程检查清单
-
-- [ ] 是否知道当前库默认隔离级别。
-- [ ] 是否区分快照读和当前读。
-- [ ] 核心扣减是否用条件更新，而不是先查再改。
-- [ ] 是否用唯一索引兜住幂等和唯一性。
-- [ ] 事务里是否避免外部调用。
-- [ ] 长事务是否会导致 undo log 压力。
-- [ ] 是否用 `SELECT ... FOR UPDATE` 明确写前锁定。
-- [ ] 是否知道 `READ COMMITTED` 和 `REPEATABLE READ` 的 ReadView 差异。
-- [ ] 是否用测试复现并发场景，而不是靠想象。
-
-## 参考
-
-- [MySQL Transaction Isolation Levels](https://dev.mysql.com/doc/refman/8.4/en/innodb-transaction-isolation-levels.html)
-- [MySQL Consistent Nonlocking Reads](https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html)
-- [MySQL InnoDB Multi-Versioning](https://dev.mysql.com/doc/refman/8.4/en/innodb-multi-versioning.html)
+1. **误区一：“默认 RR 就不会有并发覆盖和超卖”**。错。RR 解决的是快照读重复读问题，两个事务同时快照读到 `balance = 100` 再各自更新依然会丢更新或扣成负数；余额、库存必须靠条件更新、行锁、版本号或唯一约束兜底。
+2. **误区二：“有了 MVCC 就不需要锁了”**。错。MVCC 只解决了**读写冲突**，让读不阻塞写、写不阻塞读；但**写写冲突**以及当前读依然完全依赖 InnoDB 的行锁、间隙锁和临键锁。
+3. **误区三：“事务包得越大越安全”**。恰恰相反。一个长事务迟迟不提交，它的 `ReadView` 就会卡住后台 **Purge 线程**，导致在这个快照之后产生的所有历史 Undo Log 都无法回收，引发回滚段表空间暴涨、版本链变长拖慢全库查询，同时持锁时间拉长成倍推高死锁与连接池耗尽风险。外部 RPC、MQ 发送、文件上传一律放到数据库事务外面。

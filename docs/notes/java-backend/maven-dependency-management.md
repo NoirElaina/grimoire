@@ -5,50 +5,13 @@ sidebarTitle: Maven 依赖管理
 
 # Maven 依赖管理
 
-> Maven 不只是“下载 jar 包”。后端项目依赖冲突、版本不一致、构建失败、线上类找不到，很多都是 Maven 地基没打好。
+很多开发者把 Maven 当成“复制 XML 坐标下载 jar 包的工具”，直到项目变大、模块变多，编译好好的代码一上线就报 `NoSuchMethodError`、`ClassNotFoundException` 或 `UnsupportedClassVersionError`，才意识到依赖管理就是 Java 工程的地基。
 
-## 最小 POM
+## `dependencyManagement` 与 BOM 版本矩阵
 
-常见 Spring Boot 项目：
+在标准的 Spring Boot 项目里，`<parent>` 继承了 `spring-boot-starter-parent`，它背后引入了 `spring-boot-dependencies` 这张庞大的 **BOM（Bill of Materials，物料清单）**，替我们锁定了 Spring Framework、Jackson、Tomcat、Hibernate Validator、Micrometer、Logback 等上百个组件彼此兼容的版本号。因此引入官方 starter 时**不要随手硬写 `<version>`**，否则极易打破版本矩阵引发隐蔽冲突。
 
-```xml
-<parent>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-parent</artifactId>
-    <version>3.5.0</version>
-    <relativePath/>
-</parent>
-
-<dependencies>
-    <dependency>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-web</artifactId>
-    </dependency>
-
-    <dependency>
-        <groupId>org.springframework.boot</groupId>
-        <artifactId>spring-boot-starter-validation</artifactId>
-    </dependency>
-</dependencies>
-```
-
-这里 starter 不写版本，因为 Spring Boot parent 已经管理。
-
-不要这样：
-
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-web</artifactId>
-    <version>3.4.1</version>
-</dependency>
-```
-
-除非你非常明确要覆盖版本，否则容易和 Boot 管理的版本矩阵冲突。
-
-## dependencyManagement
-
-`dependencyManagement` 只管版本，不会自动引入依赖。
+引入第三方组件套件（如 MyBatis-Plus、Spring Cloud）时，同样应当使用 `<dependencyManagement>` 导入对方的 BOM：
 
 ```xml
 <dependencyManagement>
@@ -62,11 +25,7 @@ sidebarTitle: Maven 依赖管理
         </dependency>
     </dependencies>
 </dependencyManagement>
-```
 
-真正引入：
-
-```xml
 <dependencies>
     <dependency>
         <groupId>com.baomidou</groupId>
@@ -75,224 +34,50 @@ sidebarTitle: Maven 依赖管理
 </dependencies>
 ```
 
-理解：
+务必分清两者的边界：**`<dependencyManagement>` 只是一张“版本声明表”，绝不会实际把 jar 包引入 classpath**；只有写在 `<dependencies>` 里的坐标才会真正生效。同时不要在同一个 POM 里混用多个互相打架的 BOM（例如同时引入不兼容版本的 Spring Boot BOM 和 Spring Cloud BOM）。
 
-```text
-dependencyManagement：版本表
-dependencies：实际依赖
-```
+## 依赖作用域（`scope`）与传递依赖仲裁
 
-## BOM 是什么
+合理配置 `<scope>` 既能缩小打包体积，又能避免测试库和容器 API 污染运行期：
 
-BOM 是一张版本清单。
-
-Spring Boot BOM 会帮你统一：
-
-- Spring Framework
-- Jackson
-- Tomcat
-- Hibernate Validator
-- Micrometer
-- Logback
-- 常见第三方依赖
-
-好处：
-
-- 少写版本。
-- 降低冲突。
-- Spring Boot 升级时一起升级兼容版本。
-
-不要同时混用多个互相冲突的 BOM。
-
-## scope
-
-| scope | 含义 | 例子 |
+| `scope` | 生效阶段 | 典型代表 |
 | --- | --- | --- |
-| `compile` | 编译、运行都需要，默认 | 业务依赖 |
-| `runtime` | 编译不需要，运行需要 | MySQL 驱动 |
-| `test` | 只测试需要 | JUnit |
-| `provided` | 编译需要，运行环境提供 | Servlet API |
-| `import` | 导入 BOM | Spring Cloud BOM |
+| `compile`（默认） | 编译、测试、运行全阶段有效，且会向依赖方传递 | 业务核心库、Spring Boot Starter |
+| `runtime` | 编译期不需要，测试和运行期才加载 | JDBC 驱动（如 `com.mysql:mysql-connector-j`） |
+| `test` | 仅测试编译与运行期有效，绝不打进生产包 | `spring-boot-starter-test`、JUnit |
+| `provided` | 编译和测试期有效，运行期由外部容器或 JDK 提供 | 传统 WAR 部署时的 Servlet API、Lombok |
+| `import` | 仅用于 `<dependencyManagement>` 中导入 BOM | `spring-boot-dependencies`、`spring-cloud-dependencies` |
 
-MySQL 驱动：
+当项目引入 A，而 A 又依赖 B 时，B 就成为**传递依赖**。当多条路径同时引入同一个 jar 的不同版本时，Maven 按两条内置仲裁规则择一保留：**第一，路径最短优先（Nearest Definition Wins）**——离当前 POM 跳数越近的版本胜出；**第二，路径长度相同时，POM 中声明靠前者优先**。
 
-```xml
-<dependency>
-    <groupId>com.mysql</groupId>
-    <artifactId>mysql-connector-j</artifactId>
-    <scope>runtime</scope>
-</dependency>
-```
-
-测试依赖：
-
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-test</artifactId>
-    <scope>test</scope>
-</dependency>
-```
-
-## 传递依赖
-
-引入 A，A 又依赖 B，B 就是传递依赖。
-
-查看依赖树：
+遇到疑似版本冲突时，不要盲猜，直接用命令把依赖树拉出来看：
 
 ```bash
+# 查看完整依赖树
 mvn dependency:tree
+
+# 精准过滤某个冲突库（如 Jackson）的所有引入路径与仲裁结果（-Dverbose 会显示被省略的冲突版本）
+mvn dependency:tree -Dverbose -Dincludes=com.fasterxml.jackson.core
 ```
 
-只看某个依赖：
+确认某个第三方库带入了不需要或冲突的旧版传递依赖（如老式 `commons-logging`）后，再精准使用 `<exclusions>` 排除。切忌为了“看着干净”随手排除，排除前务必确认是谁引入的、运行期有没有替代实现，并跑通启动与单测。
 
-```bash
-mvn dependency:tree -Dincludes=com.fasterxml.jackson.core
-```
+## 多模块父子工程与插件版本锁定
 
-常见问题：
+多模块后端项目通常采用一个 `<packaging>pom</packaging>` 的父工程统一管辖所有子模块（如 `flashmart-common`、`flashmart-api`、`flashmart-order`）：
+- **版本收口**：所有第三方 BOM、公共依赖版本和构建插件版本一律集中在父 POM 的 `<dependencyManagement>` 和 `<pluginManagement>` 中；子模块只声明自己实际用到的坐标且不写版本号。
+- **单向依赖防环**：`common` 基础模块绝不能反向依赖业务模块；对外暴露的 `api` 契约模块只放 DTO 和接口定义，绝不把数据库、Redis 等内部实现依赖泄漏给调用方。
 
-```text
-项目引入了两个不同版本的 jackson-databind
-编译能过，运行时报 NoSuchMethodError
-```
+除了业务依赖，**构建插件的版本同样必须锁定**，尤其是 `maven-compiler-plugin`（用 `<release>21</release>` 锁定编译字节码版本，防止和生产 JRE 不一致）、`maven-surefire-plugin`、`spring-boot-maven-plugin` 和 `flyway-maven-plugin`。
 
-排查：
+## 常见 Classpath 报错排查对照
 
-```bash
-mvn dependency:tree -Dverbose
-```
+| 报错类型 | 典型成因 | 排查动作 |
+| --- | --- | --- |
+| `ClassNotFoundException` | 运行期类路径确实找不到该类 | 检查是否误设了 `provided` / `test` scope，或被 `<exclusions>` 误排 |
+| `NoSuchMethodError` | **最典型的版本冲突**：编译期用的是新版，运行期仲裁进了旧版 | 运行 `mvn dependency:tree -Dverbose` 定位谁拉进了旧版并在 `<dependencyManagement>` 锁定 |
+| `NoClassDefFoundError` | 编译期存在，运行期加载类或静态初始化失败 | 查传递依赖缺失，或向上翻找首次触发的 `ExceptionInInitializerError` |
+| `Dependency convergence error` | 启用了 `maven-enforcer-plugin` 且存在多版本分歧 | 按报错路径统一收敛版本号 |
+| `UnsupportedClassVersionError` | 高版本 JDK 编译的 class 跑在了低版本 JRE 上 | 核对 `maven-compiler-plugin` 的 `<release>` 配置与运行环境 `java -version` |
 
-## exclusions
-
-排除传递依赖：
-
-```xml
-<dependency>
-    <groupId>some.group</groupId>
-    <artifactId>some-client</artifactId>
-    <exclusions>
-        <exclusion>
-            <groupId>commons-logging</groupId>
-            <artifactId>commons-logging</artifactId>
-        </exclusion>
-    </exclusions>
-</dependency>
-```
-
-不要为了“看起来干净”随手排除。
-
-排除前先确认：
-
-- 谁引入了它。
-- 它是否运行时需要。
-- 是否有替代实现。
-- 排除后测试和启动是否正常。
-
-## 多模块项目
-
-父 POM：
-
-```xml
-<packaging>pom</packaging>
-
-<modules>
-    <module>flashmart-common</module>
-    <module>flashmart-api</module>
-    <module>flashmart-order</module>
-</modules>
-
-<dependencyManagement>
-    <dependencies>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-dependencies</artifactId>
-            <version>${spring-boot.version}</version>
-            <type>pom</type>
-            <scope>import</scope>
-        </dependency>
-    </dependencies>
-</dependencyManagement>
-```
-
-子模块：
-
-```xml
-<parent>
-    <groupId>org.example</groupId>
-    <artifactId>flashmart</artifactId>
-    <version>1.0.0</version>
-</parent>
-```
-
-规则：
-
-- 版本统一放父 POM。
-- 子模块只声明自己需要的依赖。
-- common 不要反向依赖业务模块。
-- api 模块不要依赖所有实现细节。
-
-## 插件管理
-
-插件也要管版本。
-
-```xml
-<build>
-    <pluginManagement>
-        <plugins>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-compiler-plugin</artifactId>
-                <version>3.13.0</version>
-                <configuration>
-                    <release>21</release>
-                </configuration>
-            </plugin>
-        </plugins>
-    </pluginManagement>
-</build>
-```
-
-常见插件：
-
-- `maven-compiler-plugin`
-- `maven-surefire-plugin`
-- `spring-boot-maven-plugin`
-- `flyway-maven-plugin`
-
-构建问题不要只看依赖，也要看插件版本。
-
-## 常见报错
-
-| 报错 | 常见原因 |
-| --- | --- |
-| `ClassNotFoundException` | 运行时依赖没进包，scope 错了 |
-| `NoSuchMethodError` | 版本冲突，编译和运行不是同一个版本 |
-| `NoClassDefFoundError` | 编译有，运行缺 |
-| `Dependency convergence error` | 多版本依赖冲突 |
-| `UnsupportedClassVersionError` | JDK 编译版本和运行版本不一致 |
-
-排查顺序：
-
-```text
-1. 看报错类属于哪个 jar
-2. mvn dependency:tree 查版本
-3. 看是否被 exclusions 排掉
-4. 看 scope 是否正确
-5. 看 Spring Boot / Spring Cloud 版本矩阵
-6. clean 后重新构建
-```
-
-## 去空话检查
-
-- [ ] Spring Boot starter 不乱写版本。
-- [ ] 第三方版本集中在 `dependencyManagement`。
-- [ ] 知道 `dependencyManagement` 不等于实际引入。
-- [ ] 会用 `mvn dependency:tree` 查冲突。
-- [ ] 不随手 exclusions。
-- [ ] 多模块版本由父 POM 管。
-- [ ] JDK 编译版本和运行版本一致。
-
-## 参考
-
-- [Maven Dependency Mechanism](https://maven.apache.org/guides/introduction/introduction-to-dependency-mechanism.html)
+遇到诡异的本地构建残留问题时，最后别忘了执行 `mvn clean package` 清空 `target` 目录重新验证。

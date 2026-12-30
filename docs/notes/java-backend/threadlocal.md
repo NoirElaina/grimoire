@@ -5,42 +5,19 @@ sidebarTitle: ThreadLocal
 
 # Java ThreadLocal
 
-> `ThreadLocal` 不是把变量“变成线程安全”，而是让每个线程都有自己的一份变量副本。它常用于请求上下文、traceId、用户信息、事务上下文。源码题里高频问的是 `ThreadLocalMap` 的结构、弱引用、内存泄漏和跨线程传递，而不是它怎么用。
+在多线程并发处理请求时，如果我们把当前登录用户或链路追踪 ID 存在一个普通的静态变量（如 `private static UserContext currentUser;`）里，不同线程同时读写立刻就会互相覆盖。`ThreadLocal` 提供的思路截然不同：它不靠加锁竞争同一份数据，而是为**每个线程维护一份彼此隔离的独立副本**。调用 `CURRENT_USER.get()` 时，每个线程拿到的都是属于自己的那一份上下文。
 
-## 它解决什么问题
+在 Java 后端框架里，这套机制随处可见：HTTP 请求的 `traceId` 透传、当前登录态 `UserContext`、多租户 ID、动态数据源路由键，以及 Spring 声明式事务底层的 `TransactionSynchronizationManager`（把当前线程绑定的数据库连接 `ConnectionHolder` 存在 `ThreadLocal` 里，保证同一事务内的多次 DAO 调用拿到同一条物理连接），全都是基于 `ThreadLocal` 构建的。
 
-普通共享变量：
+## 标准封装与使用规范
 
-```java
-private static UserContext currentUser;
-```
-
-多个线程同时读写会互相覆盖。
-
-`ThreadLocal`：
-
-```java
-private static final ThreadLocal<UserContext> CURRENT_USER = new ThreadLocal<>();
-```
-
-每个线程访问 `CURRENT_USER.get()` 时，拿到的是当前线程自己的值。
-
-典型场景：
-
-- 请求 traceId。
-- 当前登录用户。
-- 租户 ID。
-- 数据源路由上下文。
-- Spring 事务上下文（`TransactionSynchronizationManager` 内部就是 ThreadLocal）。
-
-## 基本用法
+在实际项目中，通常会把 `ThreadLocal` 封装成一个工具类，并在 Web 请求的入口过滤器（或拦截器）里以 `try-finally` 的形式成对执行 `set` 和 `remove`：
 
 ```java
 public final class UserContextHolder {
     private static final ThreadLocal<UserContext> HOLDER = new ThreadLocal<>();
 
-    private UserContextHolder() {
-    }
+    private UserContextHolder() {}
 
     public static void set(UserContext context) {
         HOLDER.set(context);
@@ -56,7 +33,7 @@ public final class UserContextHolder {
 }
 ```
 
-过滤器里使用：
+在 `Filter` 中的标准生命周期绑定：
 
 ```java
 try {
@@ -67,238 +44,157 @@ try {
 }
 ```
 
-重点是：
+`set` 之后必须在 `finally` 里 `remove`，这几乎是使用 `ThreadLocal` 的第一铁律。至于为什么不 `remove` 会酿成大祸，必须潜入源码看看数据究竟存在哪里。
 
-```text
-set 之后必须 remove。
-```
+## 底层存储真相：数据存在 `Thread` 里，而不是 `ThreadLocal` 里
 
-## 数据存在哪：不是存在 ThreadLocal 里
-
-这是最常被答错的点。数据不是存在 `ThreadLocal` 对象里，而是存在**每个 Thread 自己**的 `ThreadLocalMap` 里：
-
-```text
-Thread
-  -> ThreadLocalMap threadLocals     // 线程的成员变量
-      -> Entry[] table
-          -> Entry.key   : ThreadLocal 弱引用
-          -> Entry.value : 业务对象强引用
-```
-
-源码里 `Thread` 有这么个字段：
+这是初学时最容易想反的地方。很多人以为 `ThreadLocal` 内部维护着一个 `Map<Thread, T>`，用当前线程去查值。但 JDK 的真实设计恰好相反——**数据存在每个 `Thread` 对象自己的成员变量 `threadLocals` 里，`ThreadLocal` 对象本身不存任何业务数据，它只是那个 Map 里的一把 key**。
 
 ```java
+// java.lang.Thread 中的成员变量
 ThreadLocal.ThreadLocalMap threadLocals = null;
 ```
 
-`ThreadLocal` 自己不持有任何线程的数据，它只是 `ThreadLocalMap` 里的一把 **key**。所以：
+整个内存引用拓扑如下：
 
-- 一个线程内放多个不同的 `ThreadLocal`，都进同一个 `ThreadLocalMap`，用不同 key 区分。
-- 同一个 `ThreadLocal` 在不同线程里，对应各自线程 map 里的不同 entry，天然隔离。
+<NoteTree :nodes="[
+  {
+    name: 'Thread (当前线程实例)',
+    tag: '数据真正宿主',
+    note: '每个线程独享一份 ThreadLocalMap',
+    children: [
+      {
+        name: 'ThreadLocalMap threadLocals',
+        tag: '定制哈希表',
+        note: '开放寻址法，初始容量 16，2 的幂次扩容',
+        children: [
+          {
+            name: 'Entry[] table',
+            tag: '槽位数组',
+            note: 'Entry extends WeakReference<ThreadLocal<?>>',
+            children: [
+              { name: 'Entry.key (referent)', tag: '弱引用', note: '指向具体的 ThreadLocal 实例' },
+              { name: 'Entry.value', tag: '强引用', note: '指向线程私有的业务对象（如 UserContext）' }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]" />
 
-`get()` 的大致流程：
+这种“线程持有 Map”的设计非常精妙：第一，不同线程操作的是各自独立的 `ThreadLocalMap`，彻底消除了并发读写冲突，无需任何锁；第二，当一个普通线程执行完毕被销毁时，它名下的 `ThreadLocalMap` 会随着线程对象一起被 GC 回收，生命周期天然对齐。
+
+顺着这个结构再看 `ThreadLocal.get()` 源码，一切就水到渠成了：
 
 ```java
 public T get() {
     Thread t = Thread.currentThread();
-    ThreadLocalMap map = getMap(t);          // 返回 t.threadLocals
+    ThreadLocalMap map = getMap(t);          // 直接返回 t.threadLocals
     if (map != null) {
-        ThreadLocalMap.Entry e = map.getEntry(this);  // this 作为 key
+        ThreadLocalMap.Entry e = map.getEntry(this);  // 以当前 ThreadLocal(this) 作为 key 查找
         if (e != null) {
             return (T) e.value;
         }
     }
-    return setInitialValue();                // 没有就走初始化
+    return setInitialValue();                // map 为空或未命中时走初始化（默认 null）
 }
 ```
 
-## ThreadLocalMap 是开放寻址，不是链表
+## `ThreadLocalMap` 的开放寻址与黄金分割哈希
 
-这是和 `HashMap` 的关键区别，面试常对比着问：
+虽然名字里带 `Map`，但 `ThreadLocalMap` 并没有实现 `java.util.Map` 接口，它的底层结构和 [HashMap 底层结构](/notes/java-backend/hashmap-structure) 有本质区别：
 
-| | HashMap | ThreadLocalMap |
+| 对比维度 | `HashMap` | `ThreadLocalMap` |
 | --- | --- | --- |
-| 冲突解决 | 链表 + 红黑树（拉链法） | 线性探测（开放寻址法） |
-| key | 强引用 | 弱引用（`Entry extends WeakReference`） |
-| 用途 | 通用 | 只服务 ThreadLocal，量小 |
+| 哈希冲突解决 | 拉链法（链表 + 红黑树） | 开放寻址法（线性探测，向后顺延找空槽） |
+| Key 引用类型 | 强引用 | 弱引用（`Entry extends WeakReference<ThreadLocal<?>>`） |
+| 扩容触发阈值 | `capacity * 0.75` | `capacity * 2 / 3`（先清理过期槽位，仍超 `threshold * 3 / 4` 才翻倍扩容） |
+| 设计目标 | 通用海量键值对存储 | 专服务于单线程内少量上下文变量，结构极简省内存 |
 
-`Entry` 定义：
-
-```java
-static class Entry extends WeakReference<ThreadLocal<?>> {
-    Object value;
-    Entry(ThreadLocal<?> k, Object v) {
-        super(k);     // key 是弱引用
-        value = v;    // value 是强引用
-    }
-}
-```
-
-定位下标用 `ThreadLocal` 自己的 hash：
-
-```java
-int i = key.threadLocalHashCode & (len - 1);
-```
-
-每个 `ThreadLocal` 实例的 hash 由一个原子计数器按固定步长递增生成：
+定位数组下标时，`ThreadLocalMap` 使用的是 `int i = key.threadLocalHashCode & (len - 1);`。每个 `ThreadLocal` 实例在创建时，都会从一个静态 `AtomicInteger` 中按固定步长领取一个哈希码：
 
 ```java
 private static final int HASH_INCREMENT = 0x61c88647;
 ```
 
-`0x61c88647` 是和黄金分割相关的魔数，作用是让连续创建的 `ThreadLocal` 的 hash 在 2 的幂大小的数组里**散得尽量均匀**，减少线性探测的冲突。
+`0x61c88647` 是一个与斐波那契散列（黄金分割比 $\frac{\sqrt{5}-1}{2} \times 2^{32}$）直接相关的魔数。它的数学特性在于：**连续创建的 `ThreadLocal` 实例生成的哈希值，在长度为 2 的幂次的数组中能够极其均匀地铺开**，最大程度减少线性探测的聚集冲突。当 `set` 时如果目标下标已被其他 `ThreadLocal` 占用，就顺着数组往后一格格探测（`nextIndex`），直到找到相同 key（覆盖 value）、遇到 `key == null` 的过期槽位（替换并顺带清理），或者遇到空槽位直接插入。
 
-`set` 时如果下标被占，就向后线性探测找空位或同 key 位；`get` 没命中也向后探测。所以 ThreadLocalMap 的冲突不是挂链表，而是“往后挪一格”。
+在扩容策略上，`ThreadLocalMap` 也很克制：当元素数量达到 `len * 2 / 3` 时先触发 `rehash()`，第一步是全表扫描执行 `expungeStaleEntries()` 清理所有 key 已被回收的陈旧 Entry；只有清理完后有效元素数依然 `>= threshold * 3 / 4`（即超过容量的一半）时，才会真正 `resize()` 将数组长度翻倍。
 
-## 为什么 key 用弱引用
+## 为什么 Key 用弱引用？内存泄漏与脏数据怎么发生？
 
-设计意图：尽量让 `ThreadLocal` 对象能被回收，避免泄漏扩大。
-
-引用链是这样的：
-
-```text
-ThreadLocal 静态引用 --强--> ThreadLocal 对象 <--弱-- Entry.key
-                                                Entry.value --强--> 业务对象
-Thread --强--> ThreadLocalMap --强--> Entry[] --强--> Entry
-```
-
-假设某个 `ThreadLocal` 不再被外部强引用（比如局部变量用完了）：
-
-- 如果 key 是**强引用**，Entry 一直引着它，`ThreadLocal` 永远回收不掉。
-- key 用**弱引用**，下次 GC 就能回收这个 `ThreadLocal`，Entry 的 key 变成 `null`。
-
-但这里有个关键：**key 被回收了，value 还是强引用，依然挂在 map 里**。这就是内存泄漏的根源。
-
-## 内存泄漏到底怎么发生
-
-泄漏链路：
-
-```text
-ThreadLocal 对象被 GC -> Entry.key == null
-但 Entry.value 仍被 Entry 强引用
-Entry 被 Entry[] 强引用
-Entry[] 被 ThreadLocalMap 强引用
-ThreadLocalMap 被 Thread 强引用
-=> 只要这个线程不死，value 就一直释放不了
-```
-
-普通线程执行完就结束，`Thread` 被回收，整条链跟着断，没事。
-
-问题出在**线程池**：线程长期存活、反复复用，`ThreadLocalMap` 一直在，泄漏的 value 会越积越多。
-
-ThreadLocal 自己有“被动清理”机制：`get`、`set`、`remove` 过程中遇到 key 为 null 的 stale entry（`expungeStaleEntry` / `cleanSomeSlots`）会顺手清掉。但它**只清探测过程中碰到的那些**，不保证清干净。如果你 set 之后再也不碰这个 ThreadLocal，泄漏的 value 可能永远等不到被动清理。
-
-所以唯一可靠的做法是：
+看看 `Entry` 的定义：
 
 ```java
-try {
-    THREAD_LOCAL.set(value);
-    doWork();
-} finally {
-    THREAD_LOCAL.remove();   // 唯一可靠的清理
+static class Entry extends WeakReference<ThreadLocal<?>> {
+    Object value;
+    Entry(ThreadLocal<?> k, Object v) {
+        super(k);     // key 交给 WeakReference 保管，属于弱引用
+        value = v;    // value 是普通字段，属于强引用
+    }
 }
 ```
 
-`remove()` 会把 entry 的弱引用 key 清掉并调 `expungeStaleEntry` 把 value 也置 null，彻底断开。
+之所以把 `key` 设计成弱引用，是一种**防御性止损**：假设某段代码在局部作用域里创建了一个 `ThreadLocal` 对象，用完后外部不再持有它的强引用。如果 `Entry.key` 也是强引用，那么只要线程还活着，`Thread -> ThreadLocalMap -> Entry -> ThreadLocal` 这条强引用链就会把 `ThreadLocal` 对象永远钉死在堆里；改成弱引用后，下一次 GC 就能把无主 `ThreadLocal` 回收掉，使对应的 `Entry.key` 变成 `null`。
 
-## 为什么在线程池里特别危险
-
-不只是泄漏，还有**脏上下文**：
+但问题在于：**`Entry.key` 变成 `null` 了，`Entry.value` 依然被 `Entry` 强引用着**。此时堆内存里会留下一条依然可达的强引用链：
 
 ```text
-请求 A 在线程 worker-1 设置 userId=1001。
-请求 A 结束但没 remove。
-线程 worker-1 被复用处理请求 B。
-请求 B 没 set 就 get -> 读到上一个请求残留的 userId=1001。
+Thread (长期存活的线程池工作线程)
+  ──强引用──▶ ThreadLocalMap
+                ──强引用──▶ Entry[] table
+                              ──强引用──▶ Entry (key == null, 已成“孤儿”)
+                                            ──强引用──▶ value (大业务对象，永远无法被 GC)
 ```
 
-这不是理论问题，是后端项目里很常见的越权 / 数据串号事故。线程池场景下，忘记 `remove` 既漏内存又串数据。
+如果这是一条用完就销毁的普通线程，线程结束整条链自动断裂，不会泄漏。但线上服务普遍使用 Tomcat 请求线程池、MQ 消费线程池或自定义异步线程池，**工作线程会随着进程存活几天甚至几个月**。虽然 `ThreadLocalMap` 在 `get()`、`set()`、`remove()` 时内置了“被动启发式清理”（`expungeStaleEntry` / `cleanSomeSlots`），会顺手把探测路径上碰到的 `key == null` 槽位清掉，但它只清理路过的槽位，绝不保证清干净——如果你 `set` 完之后再也不访问这个 `ThreadLocal`，那个孤儿 `value` 就会一直占着内存。
 
-## 扩容与 rehash
+更可怕的是，在线程池复用场景下，**忘记 `remove()` 甚至比内存泄漏更早引发线上 P0 事故——请求上下文串号（脏数据）**：
 
-简单了解即可：
+<NoteFlow :steps="[
+  {
+    title: '请求 A 进入 worker-1',
+    tag: '写入上下文',
+    desc: '过滤器解析用户 A 的 Token，调用 UserContextHolder.set(userId=1001)。'
+  },
+  {
+    title: '请求 A 异常退出未清理',
+    tag: '遗漏 remove()',
+    desc: '由于未在 finally 中调用 remove()，worker-1 的 ThreadLocalMap 里依然残留 userId=1001。'
+  },
+  {
+    title: '请求 B 复用 worker-1',
+    tag: '越权串号',
+    desc: '匿名请求 B（或跳过鉴权的接口）被分配到同一个 worker-1，直接调用 get() 竟然读到了用户 A 的身份！'
+  }
+]" />
 
-- `threshold = len * 2 / 3`，size 达到阈值触发 `rehash()`。
-- `rehash()` 先 `expungeStaleEntries()` 清理所有 stale entry，清完后如果 size 仍 `>= threshold * 3/4` 才真正 `resize()`（容量翻倍）。
-- 数组长度始终是 2 的幂，所以能用 `& (len-1)` 取下标。
+而调用 `ThreadLocal.remove()` 时，底层会精准定位到该 `Entry`，先调用 `e.clear()` 断开弱引用，再立即执行 `expungeStaleEntry(i)` 把 `e.value = null` 并重排后续探测链上的元素，彻底斩断内存泄漏与数据串号两条隐患。
 
-这套设计是为了在小数据量下尽量靠清理 stale entry 来腾空间，而不是急着扩容。
+## 跨线程传递：`InheritableThreadLocal` 与 `TransmittableThreadLocal`
 
-## ThreadLocal 不会自动跨线程
+`ThreadLocal` 绑定在 `Thread.currentThread()` 上，一旦业务代码里开启了异步任务，上下文立刻就会丢失：
 
 ```java
 UserContextHolder.set(userContext);
 
 CompletableFuture.runAsync(() -> {
-    UserContext context = UserContextHolder.get(); // 通常是 null
+    UserContext context = UserContextHolder.get(); // 换了工作线程，这里拿到的是 null
 });
 ```
 
-原因很直接：ThreadLocal 绑定的是 `Thread.currentThread()`，异步任务换了线程，新线程的 `ThreadLocalMap` 里没有这份数据。
+为了解决父子线程传递，JDK 提供了 `InheritableThreadLocal`。它的底层原理并不神秘：`Thread` 类除了 `threadLocals`，还多维护了一个 `inheritableThreadLocals` 字段。`InheritableThreadLocal` 重写了 `getMap()` 和 `createMap()`，把读写目标切换到了这个新字段。当父线程 `new Thread()` 执行 `Thread.init()` 时，JVM 会检查父线程的 `inheritableThreadLocals` 是否为空，如果不为空就浅拷贝一份给新创建的子线程。
 
-要传递有几种方式，从简单到复杂：
+但 **`InheritableThreadLocal` 在线程池场景下几乎必然失效**。因为拷贝动作只发生在**子线程被创建的那一瞬间**，而线程池里的工作线程是提前建好并反复复用的，每次 `submit` 任务根本不会触发 `Thread.init()`，导致异步任务拿到的要么是 `null`，要么是线程第一次被创建时继承的早已过期的旧请求上下文。
 
-- 显式把参数传给异步任务（最清楚，首选）。
-- `InheritableThreadLocal`（只能在**新建子线程**时继承）。
-- `TransmittableThreadLocal`（解决线程池复用场景）。
-- 提交任务时手动复制上下文到任务包装器里。
+要真正解决线程池跨线程透传，工程界最成熟的标准方案是阿里巴巴开源的 **`TransmittableThreadLocal`（TTL）**。它通过装饰器模式包装线程池（`TtlExecutors.getTtlExecutorService`）或任务（`TtlRunnable` / `TtlCallable`），把上下文传递的时机从“线程创建时”挪到了“任务提交与执行边界”：
 
-## InheritableThreadLocal
+1. **捕获（Capture）**：父线程提交任务时，抓取当前线程中所有活跃 TTL 的值形成一份快照，保存在任务包装器里。
+2. **回放（Replay）**：任务真正调度到线程池的某个 worker 线程执行前，先备份 worker 线程原有的上下文，再把快照写入 worker 线程。
+3. **恢复（Restore）**：任务执行完毕（无论正常还是异常），在 `finally` 中把 worker 线程恢复到执行前的状态，彻底避免污染下一个任务。
 
-它让**子线程在被创建时**继承父线程的值：
-
-```java
-private static final InheritableThreadLocal<String> CTX = new InheritableThreadLocal<>();
-```
-
-原理：`Thread` 除了 `threadLocals`，还有一个 `inheritableThreadLocals`。在 `Thread.init`（创建线程）时，如果父线程的 `inheritableThreadLocals` 不为空，就把它复制给子线程：
-
-```java
-if (parent.inheritableThreadLocals != null)
-    this.inheritableThreadLocals =
-        ThreadLocal.createInheritedMap(parent.inheritableThreadLocals);
-```
-
-`InheritableThreadLocal` 重写了 `getMap` / `createMap`，让它操作的是 `inheritableThreadLocals` 这个字段。
-
-**为什么线程池里失效**：复制只发生在线程“创建”那一刻。线程池的线程是早就建好并复用的，提交任务时不会再触发 `Thread.init`，所以拿到的是线程**第一次创建时**继承的旧上下文，而不是当前提交任务的父线程上下文。在线程池里用它传请求上下文，结果几乎一定是错的。
-
-## TransmittableThreadLocal（跨线程池传递）
-
-阿里 `transmittable-thread-local`（TTL）就是为了解决“线程池里也要传上下文”：
-
-```java
-TransmittableThreadLocal<UserContext> context = new TransmittableThreadLocal<>();
-
-// 把线程池包一层，或用 TtlRunnable / TtlCallable 包装任务
-ExecutorService ttlExecutor = TtlExecutors.getTtlExecutorService(bizExecutor);
-```
-
-思路：
-
-```text
-提交任务时（在父线程）捕获当前 TTL 的值快照
-  -> 任务在 worker 线程真正执行前，把快照写入 worker 线程
-  -> 任务执行完，恢复 worker 线程原来的值（避免污染下一个任务）
-```
-
-它本质是在**任务提交和执行的边界**做上下文的“抓取-回放-清理”，绕开了 `InheritableThreadLocal` 只在建线程时复制的限制。常用于全链路 traceId、压测标识透传等场景。
-
-## 常见项目用法
-
-### traceId
-
-```java
-public class TraceContext {
-    private static final ThreadLocal<String> TRACE_ID = new ThreadLocal<>();
-
-    public static void set(String traceId) { TRACE_ID.set(traceId); }
-    public static String get() { return TRACE_ID.get(); }
-    public static void clear() { TRACE_ID.remove(); }
-}
-```
-
-过滤器：
+顺带一提，SLF4J / Logback 日志框架的 `MDC`（Mapped Diagnostic Context）底层（`MDCAdapter`）同样基于 `ThreadLocal`。在过滤器中写入 `traceId` 时，通常需要同时管理业务上下文与 `MDC`：
 
 ```java
 try {
@@ -311,68 +207,8 @@ try {
 }
 ```
 
-顺带一提：日志框架的 `MDC` 底层也是 ThreadLocal（`MDCAdapter`），所以异步线程里 MDC 同样会丢，需要 TTL 或手动透传。
+同样，异步线程里的 `MDC` 也会丢失，需要配合 TTL 或自定义 `TaskDecorator` 在提交任务前手动抓取和回放。
 
-### 当前用户
+## 工程实践中的三个避坑原则
 
-```java
-Long userId = UserContextHolder.get().userId();
-```
-
-这种写法方便，但不要滥用。核心业务方法最好仍然显式传入 `userId`：
-
-```java
-orderService.createOrder(userId, request);
-```
-
-否则方法依赖隐藏上下文，测试和排查都会变差。
-
-## 常见坑
-
-### 忘记 remove
-
-最大坑。尤其是 Web 请求线程池、MQ 消费线程池、自定义异步线程池。既漏内存又串上下文。
-
-### 用 ThreadLocal 藏业务参数
-
-如果一个方法必须依赖 `userId`，优先显式传参。ThreadLocal 适合横切上下文，不适合替代方法参数。
-
-### 以为它解决并发共享对象
-
-ThreadLocal 让每个线程有自己的引用。如果多个线程放进去的是**同一个可变对象**，仍然可能并发不安全。
-
-### 异步 / 线程池读不到上下文
-
-线程变了上下文就没了。`InheritableThreadLocal` 在线程池里也不行，要用 TTL 或显式传参。
-
-## 回答模板
-
-```text
-ThreadLocal 的数据不存在 ThreadLocal 对象里，而是存在每个 Thread 的 ThreadLocalMap 里，
-ThreadLocal 只是这个 map 的 key。
-
-ThreadLocalMap 用开放寻址（线性探测）解决冲突，Entry 的 key 是 ThreadLocal 的弱引用，value 是强引用。
-key 用弱引用是为了让没人引用的 ThreadLocal 能被回收；但 value 是强引用，
-所以线程池里 set 后不 remove，线程长期存活，value 释放不掉会泄漏，还可能被下一个请求误读。
-get/set/remove 会被动清理 key 为 null 的 entry，但不彻底，必须 try-finally remove。
-
-跨线程不会自动传递：InheritableThreadLocal 只在建线程时复制，线程池失效；
-要在线程池里透传上下文用阿里的 TransmittableThreadLocal。
-```
-
-## 检查清单
-
-- [ ] 能说清数据存在 Thread 的 ThreadLocalMap 里，ThreadLocal 只是 key。
-- [ ] 能对比 ThreadLocalMap 开放寻址 vs HashMap 拉链。
-- [ ] 能讲清 key 弱引用、value 强引用，以及内存泄漏的完整引用链。
-- [ ] 知道被动清理不彻底，`remove` 才是可靠手段。
-- [ ] 只把它用于上下文，而不是替代业务参数。
-- [ ] `set` 后一定 `finally remove`，尤其在线程池里。
-- [ ] 知道 `InheritableThreadLocal` 在线程池里失效的原因。
-- [ ] 跨线程池传上下文用 TTL，或显式传参。
-
-## 参考
-
-- [Java ThreadLocal API](https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/lang/ThreadLocal.html)
-- [OpenJDK ThreadLocal source](https://github.com/openjdk/jdk/blob/master/src/java.base/share/classes/java/lang/ThreadLocal.java)
-- [alibaba/transmittable-thread-local](https://github.com/alibaba/transmittable-thread-local)
+在日常开发中，除了“线程池场景必须 `try-finally remove()`”这条红线，还有两个容易被误用的边界。第一，**不要用 `ThreadLocal` 隐藏核心业务参数**。它只适合承载 `traceId`、租户标识、灰度标、事务连接这类横切上下文；如果 `orderService.createOrder(userId, request)` 强依赖 `userId`，就应该老老实实写在方法签名里，否则方法会隐式依赖外部环境，单元测试、异步复用和问题排查都会变得极其痛苦。第二，**不要误以为 `ThreadLocal` 能让共享可变对象变安全**——它隔离的只是每个线程手里的**对象引用**；如果你把同一个 `List` 或同一个可变的 `Config` 实例 `set` 进多个线程的 `ThreadLocal`，多线程修改的依然是堆里同一个对象，照样存在并发安全问题。

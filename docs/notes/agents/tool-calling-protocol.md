@@ -5,14 +5,55 @@ sidebarTitle: 工具调用协议
 
 # 工具调用协议
 
-> 工具调用不是“模型想调什么就调什么”。工程里要把工具定义、参数校验、权限、执行、错误、幂等、观测都协议化。
+刚开始接触大模型开发时，很容易产生一个错觉：模型“调用”了我的工具，所以是模型直接连上了我的数据库、读了我的本地文件或者发了 HTTP 请求。
 
-## Tool Definition
+事实完全相反。**模型从头到尾都不会执行任何外部代码**，它只做一件事：根据你传进去的工具描述，在输出流里吐出一段结构化的 JSON 请求，告诉宿主应用“我建议你帮我调一下这个函数，参数大概长这样”。真正去校验权限、连数据库、发请求、处理超时、把结果塞回对话历史的，全都是你自己的宿主运行时（Host Runtime）。
+
+理解了这条硬边界，你就能明白为什么生产级 Agent 不能把工具调用当成简单的“塞几个函数给模型”，而必须把工具定义、参数校验、风险审批、结果回填、幂等控制和链路追踪全部协议化。
+
+## Function Calling 的完整生命周期
+
+把一次带工具调用的对话拆开来看，模型和宿主应用其实是打乒乓球的关系，整个闭环需要经过两次甚至多次模型请求才能产出一句最终回答：
+
+<NoteFlow :steps="[
+  { title: '1. 注入工具定义', desc: '宿主应用把用户问题和所有可用工具的 JSON Schema 拼进请求发给模型' },
+  { title: '2. 模型输出 tool_call', desc: '模型判断单靠参数记忆答不上来，于是返回一个或多个结构化调用请求（含唯一 id）' },
+  { title: '3. 宿主拦截与校验', desc: '应用层解析 tool_call，按序做工具存在性检查、JSON Schema 校验、RBAC 鉴权与高风险审批' },
+  { title: '4. 真实执行与裁剪', desc: '在超时与重试策略下执行本地函数、HTTP API 或 MCP tools/call，对返回数据做脱敏与分页裁剪' },
+  { title: '5. 回填 tool_result', desc: '将结果按原 toolCallId 包装成 tool_result 消息追加进对话历史，再次请求模型继续推理' }
+]" />
+
+为什么要多此一举地“二次请求模型”？因为大模型本身是无状态的纯文本/Token 预测器，工具执行完的结果不会自动凭空出现在模型的注意力窗口里。只有应用把 `tool_result` 作为一条新消息追加进 `messages` 数组重新发给模型，模型才能“看见”刚才查出来的订单状态，从而给出“订单 O10086 当前状态是已支付”的准确答复；如果忘了回填，模型就只能靠猜。
+
+而且很多时候一轮还不够。模型查完订单可能发现还需要查退款政策、再算违约金，所以工程上几乎都是在一个带上限的 `for` 循环里反复推进：
+
+```python
+for step in range(max_tool_rounds):
+    response = call_model(messages, tools)
+
+    if not response.tool_calls:
+        return response.final_text
+
+    for tool_call in response.tool_calls:
+        tool_result = handle_tool_call(tool_call)
+        messages.append(tool_result)
+
+raise RuntimeError("超过最大工具调用轮数")
+```
+
+这段主循环骨架虽短，却藏着几个关键设计：
+- **`max_tool_rounds`**：硬性的轮数熔断器。如果没有它，一旦工具报错或模型陷入逻辑死胡同，它就会无限重复查询，把 Token 预算和下游接口一起打穿。
+- **`response.tool_calls`**：一次模型响应里可能包含**多个并行调用**（比如同时查 `get_user`、`get_order` 和 `get_refund_policy`）。宿主运行时可以根据工具之间有没有参数依赖，决定是并发跑还是按依赖拓扑串行跑——如果工具 B 的入参依赖工具 A 的输出，就绝不能盲目并行。
+- **终止条件**：除了模型主动输出 `final_text` 正常收尾外，触发最大轮数、工具不可恢复失败、用户手动取消、或者高风险审批被拒，都必须能干净地跳出循环。
+
+## Tool Definition：模型选工具的唯一依据
+
+模型并不知道你的代码内部怎么写，它决定“用不用工具、选哪个工具、参数怎么填”，依据全部来自你传给它的 **Tool Definition**：
 
 ```json
 {
   "name": "search_docs",
-  "description": "Search project documentation by keyword.",
+  "description": "Search project documentation by keyword. Use for internal architecture and config lookup; do not use for live web news.",
   "inputSchema": {
     "type": "object",
     "properties": {
@@ -36,28 +77,24 @@ sidebarTitle: 工具调用协议
 }
 ```
 
-工具描述要写：
+逐个拆开看这些字段在协议里的作用：
+- **`name` 与 `description`**：这是模型路由的核心特征。千万不要随手写一句 `Useful tool.`，那等同于蒙住模型的眼睛让它盲选。一份合格的 `description` 必须讲清五件事：工具做什么、什么时候该用（以及什么时候不该用）、输入字段含义、返回什么、有哪些明确限制。
+- **`inputSchema`**：基于 JSON Schema 规范声明入参结构。`minLength`/`maxLength`、`minimum`/`maximum` 限定了取值边界，`required` 标明必填项。特别要注意 **`additionalProperties: false`**——明确关闭额外属性，能防止模型自己脑补出不存在的字段名（比如把 `limit` 写成 `topK`），同时也是开启严格结构化输出（Structured Outputs）的前置要求。
+- **`riskLevel` 与 `timeoutMs`**：这两项是给宿主运行时看的元数据（发送给模型 API 时通常会被剥离），用来驱动后续的权限拦截、人工审批与超时熔断。
 
-- 工具做什么。
-- 什么时候该用。
-- 输入字段含义。
-- 输出是什么。
-- 明确限制。
+::: tip Structured Outputs 为什么不能替代应用层校验？
+开启严格模式（Strict Schema）后，推理引擎底层会通过**受限解码（Constrained Decoding）**机制——在每一步采样 Token 之前，利用状态机或 CFG 语法掩码把不符合 JSON Schema 的 Token 概率直接置零——从而在语法层面保证模型吐出的 JSON 严丝合缝。
 
-不要写：
+但这绝对不等于应用层可以跳过校验：JSON Schema 只能约束“数据长什么样”，它不懂业务权限（当前用户能不能查别人的订单）、不懂风险审批（删除和支付要不要弹窗确认），更不会替你处理超时和重试。工程上永远是三层纵深防御：**Strict Schema 是第一层，应用层参数与权限校验是第二层，人工审批是高风险动作的第三层。**
+:::
 
-```text
-Useful tool.
-```
+## Tool Call 与分发器：永远不要轻信模型参数
 
-这会让模型乱选。
-
-## Tool Call
-
-模型发出的工具调用应该是结构化的：
+模型决定调用工具时，吐出来的请求大致长这样：
 
 ```json
 {
+  "type": "tool_call",
   "id": "call_01HZX",
   "name": "search_docs",
   "arguments": {
@@ -67,66 +104,9 @@ Useful tool.
 }
 ```
 
-运行时用 `id` 把请求和结果关联。
+这里最容易被忽略的是 **`id`**（回填时对应 `toolCallId`）。运行时必须严格用这个全局唯一 ID 把请求和结果一一绑定，绝不能靠工具名去凑合——因为同一轮推理里，模型完全可能并行发起三次同名工具调用（比如同时用三个不同关键词调 `search_docs`），没有 `id` 就根本对不上号。
 
-不要只靠工具名关联，因为同一轮可能并行调用多个同名工具。
-
-## Function Calling 底层流程
-
-Function Calling 不是模型直接执行函数。
-
-模型不会访问你的数据库、文件系统或 HTTP API。
-
-它只是在响应里生成一个结构化的“工具调用请求”。
-
-真正执行在应用代码里。
-
-完整流程：
-
-```text
-1. 应用把用户问题和 tools 定义发给模型。
-2. 模型判断是否需要工具。
-3. 如果需要，模型返回 tool_call。
-4. 应用解析 tool_call。
-5. 应用校验工具名、参数、权限和风险。
-6. 应用执行真实函数 / API / MCP tool。
-7. 应用把 tool result 作为新消息回填给模型。
-8. 模型基于 tool result 生成最终回答，或继续请求工具。
-```
-
-关键边界：
-
-```text
-模型负责选择工具和生成参数。
-应用负责校验、执行、授权、超时、审计和回填。
-```
-
-### 模型到底输出什么
-
-抽象结构类似：
-
-```json
-{
-  "type": "tool_call",
-  "id": "call_01",
-  "name": "get_order",
-  "arguments": {
-    "orderNo": "O10086"
-  }
-}
-```
-
-这不是函数执行结果。
-
-这只是模型说：
-
-```text
-我需要调用 get_order，参数是 orderNo=O10086。
-```
-
-### 应用怎么处理
-
-应用层要做分发：
+拿到 `tool_call` 后，宿主应用通过统一的分发器（Dispatcher）做全链路管控：
 
 ```python
 def handle_tool_call(tool_call):
@@ -148,201 +128,50 @@ def handle_tool_call(tool_call):
         return tool_error(tool_call["id"], "TOOL_EXECUTION_ERROR", str(error))
 ```
 
-模型给的参数不能直接信。
-
-必须按 JSON Schema 校验。
-
-高风险工具还要做人工审批。
-
-### 为什么要二次请求模型
-
-工具结果不是自动进入模型脑子里。
-
-应用必须把工具结果回填：
-
-```json
-{
-  "type": "tool_result",
-  "toolCallId": "call_01",
-  "content": {
-    "orderNo": "O10086",
-    "status": "PAID"
+把分发器里的每一个环节拆解清楚：
+- **`tool_registry.get(name)`**：白名单查表。模型有时会产生幻觉，凭空编造一个根本没注册过的工具名，查表直接拦截并返回 `UNKNOWN_TOOL`，让模型意识到该工具不可用。
+- **`validate_json_schema`**：运行时强校验。一旦 `arguments` 违反了 `inputSchema`（例如 `limit` 传了 50 超过了上限 20），不要直接抛未捕获异常崩掉整个进程，而是把结构化错误回填给模型：
+  ```json
+  {
+    "toolCallId": "call_01HZX",
+    "ok": false,
+    "error": {
+      "code": "INVALID_ARGUMENTS",
+      "message": "`limit` must be <= 20",
+      "retryable": true
+    }
   }
-}
-```
+  ```
+  这样模型在下一轮就能看到明确报错并自我修正参数；当然，应用层要对单次调用的“参数自纠次数”设上限，防止它反复填错空转。
+- **`check_permission` 与 `check_risk_and_approval`**：硬性权限与风险网关，下面展开讲。
 
-然后再次请求模型。
+### Function Calling 与 MCP 的衔接
 
-模型看到工具结果后，才能回答：
+很多人会把 Function Calling 和 MCP（Model Context Protocol）混为一谈。其实它们处于不同层级：**Function Calling 是模型与宿主应用之间的调用机制，而 MCP 是宿主应用与外部工具服务之间的通信协议**。二者串联起来的链路非常清晰：
 
-```text
-订单 O10086 当前状态是已支付。
-```
+<NoteFlow :steps="[
+  { title: '模型侧', desc: '模型输出标准 tool_call' },
+  { title: 'Host 路由', desc: 'Host 查表发现该工具挂载在某个 MCP Server 上' },
+  { title: 'MCP 传输', desc: 'Host 通过 JSON-RPC 发送 tools/call 给 MCP Server' },
+  { title: 'Server 执行', desc: 'MCP Server 执行实际操作并返回原始结果' },
+  { title: 'Host 治理与回填', desc: 'Host 对返回做长度裁剪、脱敏、错误结构化与可信度标记，包装成 tool_result 回填模型' }
+]" />
 
-如果工具结果不回填，模型只能猜。
+切记不要把 MCP Server 返回的原始数据不经处理直接塞给模型——外部工具返回里可能藏着超大报文、敏感字段，甚至恶意的 Prompt Injection 文本，宿主层必须把好最后一关。
 
-### 多工具调用
+## 风险分级、权限控制与 Guardrail
 
-一次模型响应可能有多个 tool call：
+权限控制绝对不能写在 System Prompt 里祈祷模型听话，必须由运行时代码强行把关。工程上通常先把所有工具按副作用划成五个风险等级：
 
-```text
-get_user(userId)
-get_order(orderNo)
-get_refund_policy(orderType)
-```
-
-应用可以：
-
-- 串行执行。
-- 并行执行。
-- 按依赖关系执行。
-- 对高风险工具暂停审批。
-
-注意：
-
-```text
-工具 A 的结果如果是工具 B 的参数，就不能盲目并行。
-```
-
-### 工具调用循环
-
-Function Calling 通常是循环：
-
-```text
-model -> tool_call -> app executes -> tool_result -> model
-```
-
-直到：
-
-- 模型输出最终文本。
-- 达到最大轮数。
-- 工具失败。
-- 用户取消。
-- 风险审批拒绝。
-
-伪代码：
-
-```python
-for step in range(max_tool_rounds):
-    response = call_model(messages, tools)
-
-    if not response.tool_calls:
-        return response.final_text
-
-    for tool_call in response.tool_calls:
-        tool_result = handle_tool_call(tool_call)
-        messages.append(tool_result)
-
-raise RuntimeError("超过最大工具调用轮数")
-```
-
-必须设置最大轮数。
-
-否则模型可能陷入反复查工具的循环。
-
-### Structured Outputs
-
-如果工具定义启用严格 schema，模型生成的参数会更贴近 JSON Schema。
-
-但这不等于可以跳过校验。
-
-原因：
-
-- schema 只能约束形状，不懂业务权限。
-- schema 不能判断用户是否有权操作。
-- schema 不能判断删除、支付、发消息是否需要审批。
-- schema 不能替你处理超时和重试。
-
-所以：
-
-```text
-strict schema 是第一层。
-应用校验和权限控制是第二层。
-人工审批是高风险动作的第三层。
-```
-
-### Function Calling 和 MCP
-
-Function Calling 是模型侧工具调用机制。
-
-MCP 是工具服务协议。
-
-它们可以串起来：
-
-```text
-模型输出 tool_call
-  -> Host 找到这个工具来自 MCP Server
-  -> Host 发送 MCP tools/call
-  -> MCP Server 执行
-  -> Host 把结果包装成 tool_result
-  -> 回填给模型
-```
-
-不要把 MCP Server 暴露的工具结果原样塞给模型。
-
-仍然要做：
-
-- 输出长度限制。
-- 敏感字段脱敏。
-- 错误结构化。
-- 来源和可信度标记。
-
-## 参数校验
-
-执行前必须校验：
-
-```ts
-function validateToolCall(tool: ToolDefinition, call: ToolCall) {
-  if (tool.name !== call.name) {
-    throw new ToolProtocolError('TOOL_NAME_MISMATCH')
-  }
-  validateJsonSchema(tool.inputSchema, call.arguments)
-}
-```
-
-校验失败返回给模型：
-
-```json
-{
-  "toolCallId": "call_01HZX",
-  "ok": false,
-  "error": {
-    "code": "INVALID_ARGUMENTS",
-    "message": "`limit` must be <= 20",
-    "retryable": true
-  }
-}
-```
-
-让模型有机会修正参数，但要限制修正次数。
-
-## 风险分级
-
-工具按风险分级：
-
-| 等级 | 例子 | 策略 |
+| 风险等级 | 典型工具例子 | 运行时默认策略 |
 | --- | --- | --- |
-| `read` | 搜索文档、读取公开数据 | 可直接执行 |
-| `write` | 写文件、创建记录 | 需要权限检查 |
-| `external` | 发邮件、发消息、调用第三方 | 通常需要审批 |
-| `destructive` | 删除文件、删库、付款 | 强制人工审批 |
-| `privileged` | 改配置、改权限 | 默认禁用或管理员审批 |
+| `read` | 搜索文档、读取公开数据 | 权限通过后可直接执行 |
+| `write` | 写本地文件、创建内部记录 | 严格检查 RBAC 权限与操作目录范围 |
+| `external` | 发邮件、发 IM 消息、调第三方写接口 | 通常需要人工审批，限制收件人/目标白名单 |
+| `destructive` | 删除文件、删库、发起付款 | 强制人工审批，展示影响面预览 |
+| `privileged` | 修改系统配置、变更权限策略 | 默认禁用，仅允许管理员显式审批后开启 |
 
-工具定义里要写风险：
-
-```json
-{
-  "name": "send_email",
-  "riskLevel": "external",
-  "approvalRequired": true
-}
-```
-
-## 权限策略
-
-权限不是只靠 prompt 告诉模型“不要乱用”。
-
-运行时要检查：
+落到代码层，鉴权逻辑会结合用户权限集合与工具元数据一起决策：
 
 ```ts
 async function authorize(user: User, tool: ToolDefinition, args: unknown) {
@@ -356,7 +185,7 @@ async function authorize(user: User, tool: ToolDefinition, args: unknown) {
 }
 ```
 
-高危工具要有审批 payload：
+如果命中了 `approvalRequired`，弹给人工审批的 payload 绝不能只有一句干巴巴的“是否同意 Agent 继续？”，而必须让人清楚看到**将要发生什么以及影响范围有多大**：
 
 ```json
 {
@@ -372,11 +201,13 @@ async function authorize(user: User, tool: ToolDefinition, args: unknown) {
 }
 ```
 
-人应该看到“将要发生什么”，而不是只看到“是否同意 Agent 继续”。
+除了权限和审批，工具执行前后都应该套上 **Tool Guardrail（护栏）**：
+- **执行前护栏**：检查参数是否越权、文件路径有没有通过 `../` 逃逸出允许的工作目录、邮件收件人是否在白名单内。如果是 SQL 查询工具，还要在 AST 解析层卡死规则——只允许 `SELECT`、禁止访问 `information_schema`、强制带 `LIMIT`、禁止 `SELECT *`、单条查询最长执行 3 秒。
+- **执行后护栏**：扫描返回体里是否包含手机号、Token、密钥等敏感信息并自动脱敏，检查字节长度是否超标，以及确认外部写操作是否真的落盘成功。
 
-## 工具结果协议
+## 工具结果协议、裁剪与分页
 
-统一结果：
+无论是成功还是失败，回填给模型的 `tool_result` 都应该遵循统一的外壳协议，让模型和观测系统都能稳定解析：
 
 ```json
 {
@@ -388,7 +219,9 @@ async function authorize(user: User, tool: ToolDefinition, args: unknown) {
         "title": "MCP Transports",
         "url": "https://modelcontextprotocol.io/docs/concepts/transports"
       }
-    ]
+    ],
+    "nextCursor": "cursor_abc",
+    "truncated": true
   },
   "metadata": {
     "latencyMs": 83,
@@ -397,7 +230,7 @@ async function authorize(user: User, tool: ToolDefinition, args: unknown) {
 }
 ```
 
-错误结果：
+发生超时或业务异常时，返回对称的错误外壳（注意隐藏内部堆栈和数据库连接串等敏感信息）：
 
 ```json
 {
@@ -411,125 +244,24 @@ async function authorize(user: User, tool: ToolDefinition, args: unknown) {
 }
 ```
 
-错误也要回填给模型，但敏感错误不要原样暴露。
+工具返回体绝对不能无限制膨胀。曾经最常见的线上事故，就是模型调了一个日志查询工具，工具直接把几兆字节的原始日志全塞回上下文，瞬间撑爆 Token 窗口还把系统提示词挤得注意力涣散。工程上的裁剪手段通常组合使用：工具内部默认分页、对返回对象做字段白名单过滤、超长正文先做摘要、二进制文件或大附件只返回引用 ID，超出预算时在返回里显式标注 `truncated: true` 并附带 `nextCursor`，让模型需要时自己翻下一页。
 
-## 幂等
+## 幂等性、超时重试与全链路 Trace
 
-有副作用的工具要支持幂等。
+只要工具带有外部副作用（下单、扣款、发邮件），就必须直面分布式系统里最经典的难题：**请求发出去了，但网络超时没收到回包，运行时要不要重试？**
 
-例如创建订单：
-
-```json
-{
-  "name": "create_order",
-  "arguments": {
-    "userId": "10001",
-    "skuId": "20001",
-    "count": 1,
-    "idempotencyKey": "run_123:call_456"
-  }
-}
-```
-
-服务端用唯一键兜底：
+答案是：只有做好了**幂等**的写操作才允许重试。做法是在工具入参里强制携带由运行时生成的幂等键（通常由 `runId` 和 `toolCallId` 拼接，如 `run_123:call_456`），并在服务端数据库建立唯一索引兜底：
 
 ```sql
 create unique index uk_agent_tool_idempotency
 on agent_tool_execution (idempotency_key);
 ```
 
-如果 Agent 因超时重试，不能重复创建订单、重复发邮件、重复扣款。
+底层机制很直接：当第一次请求实际已落库、只是回包丢了触发超时重试时，第二次携带相同 `idempotency_key` 的请求会撞上数据库的唯一索引约束。服务端捕获冲突后，直接查出第一次的执行结果原样返回，不会重复扣款或连发两封邮件。
 
-## 超时和重试
+配合幂等机制，每个工具都需要声明明确的超时与重试策略（如 `timeoutMs: 5000`、`maxAttempts: 2`、`backoffMs: 300`）。重试只适用于网络抖动下的**只读操作**或**已实现幂等的写操作**；对于未做幂等的支付、发信、不可逆删除以及人工审批动作，一律禁止自动重试。
 
-工具必须有超时：
-
-```json
-{
-  "timeoutMs": 5000,
-  "retryPolicy": {
-    "maxAttempts": 2,
-    "backoffMs": 300
-  }
-}
-```
-
-重试只适合：
-
-- 网络抖动。
-- 读操作。
-- 幂等写操作。
-
-不适合：
-
-- 未做幂等的支付。
-- 未做幂等的发邮件。
-- 删除操作。
-- 人工审批动作。
-
-## 工具结果裁剪
-
-工具返回不能无限大。
-
-策略：
-
-```text
-1. 工具内部分页
-2. 结果字段白名单
-3. 大文本摘要
-4. 附件或文件只返回引用
-5. 超过预算时返回可继续查询的 cursor
-```
-
-坏例子：
-
-```json
-{
-  "data": "整个数据库导出内容..."
-}
-```
-
-好例子：
-
-```json
-{
-  "items": [...],
-  "nextCursor": "cursor_abc",
-  "truncated": true
-}
-```
-
-## Tool Guardrail
-
-工具执行前后都可以加 guardrail。
-
-执行前：
-
-- 参数是否越权。
-- 路径是否在允许目录。
-- SQL 是否只读。
-- 收件人是否白名单。
-
-执行后：
-
-- 返回内容是否含敏感数据。
-- 结果是否过大。
-- 外部动作是否成功。
-- 是否需要脱敏。
-
-比如 SQL 工具：
-
-```text
-只允许 SELECT
-禁止 information_schema
-必须带 limit
-禁止 select *
-最长执行 3 秒
-```
-
-## Trace 字段
-
-每次工具调用记录：
+最后，每一次工具调用都必须全量进入观测 Trace：
 
 ```json
 {
@@ -545,22 +277,4 @@ on agent_tool_execution (idempotency_key);
 }
 ```
 
-敏感参数不要直接打日志。可以记录 hash、字段摘要或脱敏值。
-
-## 去空话检查
-
-- [ ] 工具有 JSON Schema。
-- [ ] `additionalProperties` 明确关闭或说明原因。
-- [ ] 工具调用有唯一 `toolCallId`。
-- [ ] 执行前校验参数和权限。
-- [ ] 高风险工具有人工审批。
-- [ ] 写操作有幂等键。
-- [ ] 工具有超时和重试策略。
-- [ ] 工具结果可裁剪、可分页。
-- [ ] 工具调用全量进入 trace。
-
-## 参考
-
-- [OpenAI Function Calling](https://platform.openai.com/docs/guides/function-calling)
-- [OpenAI Agents SDK Tools](https://openai.github.io/openai-agents-python/agents/)
-- [OpenAI Agents SDK Tracing](https://openai.github.io/openai-agents-python/tracing/)
+这里有个细节值得留意：日志里记录的是 `argumentsHash` 或脱敏后的摘要，而不是直接把原始参数明文落盘，这样既能通过 `runId` + `toolCallId` 完整复盘“哪一轮调了什么、谁审批的、耗时多久、为什么报错”，又能避免把用户隐私或凭据泄漏进日志系统。

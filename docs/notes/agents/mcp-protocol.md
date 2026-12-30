@@ -5,98 +5,27 @@ sidebarTitle: MCP 协议
 
 # MCP 协议
 
-MCP（Model Context Protocol）不是“模型函数调用格式”，而是一套让 Agent Host 接入外部能力的协议层。
+如果说前面那篇《MCP 实战》偏重快速上手，这一篇我们把视角沉到协议栈内部，从实现一个 MCP Host / Client 的角度，拆透它的四层架构、JSON-RPC 2.0 消息分流、生命周期握手，以及 `stdio`、`Streamable HTTP` 与旧版 `HTTP + SSE` 三种传输层在网络报文与部署上的本质差异。
 
-从实现角度看，它可以拆成 4 层：
+从实现视角看，MCP 的完整调用栈清晰地分成四层：
 
-```text
-Host / Agent Runtime
-  -> MCP Client
-  -> Transport(stdio / Streamable HTTP / legacy SSE)
-  -> MCP Server(tools / resources / prompts)
-```
+<NoteFlow :steps="[
+  { title: 'Host / Agent Runtime', desc: '真正的宿主应用（IDE、聊天软件、Agent 运行时），负责向模型投影工具、做权限拦截与结果回填' },
+  { title: 'MCP Client Session', desc: 'Host 内部针对某一个 Server 维护的协议会话实例，负责请求 ID 关联、生命周期与通知路由' },
+  { title: 'Transport 传输层', desc: '负责把 JSON-RPC 报文送达对端：本地用 stdio，远程用 Streamable HTTP（或兼容 legacy SSE）' },
+  { title: 'MCP Server', desc: '外部能力提供方，按规范暴露 tools、resources、prompts 三大原语' }
+]" />
 
-这篇只记实现重点：消息怎么走、传输怎么选、`stdio`、`SSE`、`Streamable HTTP` 到底差在哪，以及 Host 需要补哪些内部逻辑。
+一个 Host 进程内部可以同时持有多个 `MCP Client` 实例，分别连向 filesystem、git、database 等不同 Server。模型永远不会直连任何 MCP Server，一切连接、路由与安全控制都在 Host 层完成。
 
-## 角色关系
+## JSON-RPC 2.0 消息层与 Pending Request 机制
 
-MCP 里有 3 个角色：
+MCP 协议载荷完全建立在 **JSON-RPC 2.0** 之上，所有往来报文只分三类：
+- **Request（带 `id` 和 `method`）**：需要对方回复，例如 `initialize`、`tools/list`、`tools/call`。
+- **Response（带原 `id` 以及 `result` 或 `error`）**：严格按 `id` 与之前的 Request 配对。
+- **Notification（有 `method` 但无 `id`）**：单向通知，无需响应，例如 `notifications/initialized`、`notifications/tools/list_changed`。
 
-| 角色 | 作用 |
-| --- | --- |
-| `Host` | 真正的应用，例如 IDE、聊天应用、Agent Runtime |
-| `Client` | Host 内部针对某个 MCP Server 的连接实例 |
-| `Server` | 外部能力提供方，暴露 tools、resources、prompts |
-
-一个 Host 可以连多个 Server：
-
-```text
-Host
-  ├─ MCP Client -> filesystem server
-  ├─ MCP Client -> git server
-  └─ MCP Client -> database server
-```
-
-模型通常不会直接连 MCP Server。模型只看到 Host 暴露给它的工具描述。真正建立连接、发请求、做权限判断、回填结果的是 Host。
-
-## MCP 消息层
-
-MCP 底层使用 JSON-RPC 2.0。消息主要有 3 类：
-
-| 类型 | 有没有 `id` | 需要响应吗 | 示例 |
-| --- | --- | --- | --- |
-| Request | 有 | 需要 | `initialize`、`tools/list`、`tools/call` |
-| Response | 有 | 对应请求 | 成功 `result` 或失败 `error` |
-| Notification | 无 | 不需要 | `notifications/initialized`、`notifications/tools/list_changed` |
-
-请求：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "search_docs",
-    "arguments": {
-      "query": "streamable http"
-    }
-  }
-}
-```
-
-成功响应：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "result": {
-    "content": [
-      {
-        "type": "text",
-        "text": "..."
-      }
-    ],
-    "isError": false
-  }
-}
-```
-
-错误响应：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "error": {
-    "code": -32602,
-    "message": "Invalid params"
-  }
-}
-```
-
-Host 侧实现时，要有一个 pending request map：
+写一个 MCP Client 时，最核心的内存数据结构是一张 **`pendingRequests` 映射表**，用来在异步双工流里把响应精准还原回对应的 Promise：
 
 ```ts
 type JsonRpcId = string | number
@@ -109,623 +38,64 @@ type PendingRequest = {
 }
 
 const pendingRequests = new Map<JsonRpcId, PendingRequest>()
-```
 
-收到消息时按规则分流：
-
-```ts
 function handleIncomingMessage(message: any) {
   if ('id' in message && ('result' in message || 'error' in message)) {
     handleResponse(message)
     return
   }
-
   if ('id' in message && message.method) {
-    handleServerRequest(message)
+    handleServerRequest(message) // 如 Server 反向发起 sampling/elicitation 请求
     return
   }
-
   if (!('id' in message) && message.method) {
     handleNotification(message)
     return
   }
-
   throw new Error('invalid JSON-RPC message')
 }
 ```
 
-这就是 MCP Client 内部最核心的一层：**按 `id` 对齐响应，按 `method` 路由请求和通知。**
+这套路由规则非常干净：**按 `id` 对齐响应，按 `method` 分发服务端反向请求和单向通知**。
 
-## 生命周期
+## 协议生命周期与两类错误边界
 
-连接建立后，不是马上调用工具，而是先初始化。
+一条 MCP 会话从建立到销毁严格遵循五个阶段：
 
-### 1. `initialize`
+1. **`initialize` 能力协商**：Client 发送自己支持的 `protocolVersion`（如 `2025-11-25`）、`capabilities`（例如是否支持 `roots`、`sampling`、`elicitation`）与 `clientInfo`；Server 回复最终协商一致的版本、自身 `capabilities`（如 `tools.listChanged`、`resources.subscribe`、`logging`）与可选 `instructions`。
+2. **`notifications/initialized` 就绪确认**：Client 收到初始化响应后发送无 `id` 通知，宣告握手完成，此后才允许发起业务请求。
+3. **能力发现与投影**：Host 调用 `tools/list`、`resources/list`、`prompts/list`。注意三类原语的控制方各不相同——**`tools` 由模型控制（model-controlled）**，Host 通过 `toModelTool()` 只把 `name/description/inputSchema` 投影给模型；**`resources` 由宿主应用控制（application-controlled）**；**`prompts` 由用户触发控制（user-controlled）**。如果 Server 声明了 `listChanged: true`，运行中发来 `notifications/tools/list_changed` 时，Host 必须立刻刷新工具缓存，防止模型拿到过期 Schema。
+4. **正常执行与两类错误区分**：调用 `tools/call` 时，MCP 明确区分了两种失败：
+   - **协议错误（JSON-RPC `error` 对象，如 `-32602 Invalid params`）**：未知 method、非法 JSON-RPC 结构等系统级错误，通常由 Host 处理，不直接原样塞给模型。
+   - **工具执行错误（JSON-RPC `result` 中设 `isError: true`）**：例如业务参数缺失 `"location is required"` 或下游接口查无此人，应当回填给模型，让模型有机会自我修正。
+5. **优雅关闭**：`stdio` 模式关闭子进程 `stdin` 等待退出（超时则 kill），HTTP 有状态模式可发 `DELETE /mcp` 显式销毁 Session。
 
-Client 先告诉 Server：
+## 三种传输层深度剖析：`stdio` vs `Streamable HTTP` vs 旧版 `HTTP + SSE`
 
-- 自己支持的协议版本
-- client capabilities
-- client info
+很多资料会把 MCP 的 `SSE` 和 `Streamable HTTP` 混为一谈，其实它们是两代完全不同的远程传输设计。
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "initialize",
-  "params": {
-    "protocolVersion": "2025-11-25",
-    "capabilities": {
-      "roots": {},
-      "sampling": {},
-      "elicitation": {}
-    },
-    "clientInfo": {
-      "name": "my-agent-host",
-      "version": "1.0.0"
-    }
-  }
-}
-```
+### 1. `stdio`（本地子进程标准传输）
 
-Server 返回：
+Host 通过 `child_process.spawn` 拉起本地 Server 子进程，用三条管道分工：`stdin` 写请求、`stdout` 读响应、`stderr` 写日志。每条 JSON-RPC 消息独占一行（`\n` 作为 Framing 分隔符），因此 **Server 端绝对不能用 `console.log` 往 `stdout` 打任何调试信息**（必须用 `console.error` 写 `stderr`），消息内部也不能夹带未转义的原始换行。Host 还要监听子进程 `exit` 事件，一旦 Server 意外崩溃，立即 reject 掉 `pendingRequests` 里所有悬空请求。它的优势是免端口、免 HTTP 鉴权、生命周期紧跟 Host；缺点是无法跨机器或多客户端共享。
 
-- 最终协商出来的协议版本
-- server capabilities
-- server info
-- 可选 instructions
+### 2. `Streamable HTTP`（现代远程标准传输）
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "result": {
-    "protocolVersion": "2025-11-25",
-    "capabilities": {
-      "tools": {
-        "listChanged": true
-      },
-      "resources": {
-        "subscribe": true,
-        "listChanged": true
-      },
-      "prompts": {
-        "listChanged": true
-      },
-      "logging": {}
-    },
-    "serverInfo": {
-      "name": "example-server",
-      "version": "1.0.0"
-    }
-  }
-}
-```
+远程 MCP Server 的当前主线。它只暴露**一个统一端点**（如 `https://example.com/mcp`），同时承接 `POST`、`GET` 和 `DELETE`：
 
-### 2. `notifications/initialized`
+- **`POST /mcp` 发送消息**：Client 必须携带 `Accept: application/json, text/event-stream`、协商后的 `MCP-Protocol-Version`，以及（若有）`MCP-Session-Id`。对于短耗时请求，Server 直接返回 `200 OK` + `Content-Type: application/json`；对于长耗时工具或中途需要发进度通知（`notifications/progress`）的请求，Server 直接在**同一条 POST 响应里**升级为 `Content-Type: text/event-stream` 推送多条 SSE 帧，最后一帧携带对应 `id` 的最终 `result`（注意 SSE 帧的 `data` 仍然是完整 JSON-RPC 报文，不要把 `event: message` 当成业务类型）。
+- **`GET /mcp` 主动推送通道**：Client 可按需开启一条额外的服务端到客户端 SSE 流，专门接收异步通知或服务端反向请求。注意**常规 POST 请求的响应应走该 POST 自身的 HTTP 响应，不要随便塞进 GET SSE 流里**（断线恢复场景除外）。
+- **Session 管理与水平扩展**：Server 可在 `initialize` 响应头下发 `MCP-Session-Id`。后续请求缺省必备 Session 返回 `400`，Session 过期失效返回 `404`（Client 收到 `404` 应自动重新走 `initialize`）。部署上，无状态（Stateless）模式最易水平扩展，有状态（Stateful）模式则需要外部 Session 存储或粘性会话。
+- **事件 ID 与断线续传**：SSE 帧带上单调 `id`（如 `stream_1:42`）后，断线重连时 Client 在 `GET /mcp` 中带上 `Last-Event-ID: stream_1:42`，Server 即可从断点重放遗漏事件（严禁把其他 stream 的事件串流重放）。另外牢记：**断开 HTTP 连接不等于取消任务**，真正取消需要发 MCP 的取消通知。
 
-初始化成功后，Client 再发通知：
+### 3. 旧版 `HTTP + SSE`（Legacy，仅作兼容）
 
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "notifications/initialized"
-}
-```
+早期版本拆分了两个端点：Client 先 `GET /sse` 建长连接，Server 推一个 `event: endpoint` 告知 `POST /message?sessionId=...` 地址；之后 Client 往 POST 端点发请求，却要从另一条 SSE 连接收响应。这种“请求与响应分离在两条连接上”的模型强依赖服务端状态，对负载均衡、背压控制和断线恢复极其不友好，因此已被 `Streamable HTTP` 取代。
 
-这之后才进入正常操作阶段。
+如果 Host 需要同时兼容新老远程 Server，推荐按如下顺序自动探测：先对目标 URL 发 `POST initialize` -> 成功则走 `Streamable HTTP` -> 若返回 `400 / 404 / 405`，再降级尝试 `GET` 建立 SSE 并等待 `endpoint` 事件按旧协议运行。
 
-### 3. 能力发现
+## Host 侧解耦抽象：`McpTransport` 与 `McpClientSession`
 
-Host 通常会拉：
-
-```text
-tools/list
-resources/list
-prompts/list
-```
-
-然后把工具描述转成模型可见 schema，把资源和 prompt 作为可选上下文入口。
-
-### 4. 正常调用
-
-最常见的是：
-
-```text
-tools/list -> 模型看到工具 -> 模型提出 tool call -> Host 发 tools/call -> Server 返回 result -> Host 回填给模型
-```
-
-### 5. 关闭
-
-- `stdio`：关闭子进程 stdin，等待进程退出，必要时 kill。
-- HTTP：如果有 session，可以用 `DELETE` 请求显式结束 session。
-
-## 核心原语
-
-MCP Server 可以暴露 3 类东西：
-
-| 原语 | 控制方 | 用途 |
-| --- | --- | --- |
-| `tools` | model-controlled | 模型可请求调用的动作 |
-| `resources` | application-controlled | Host 选择提供给模型的上下文 |
-| `prompts` | user-controlled | 用户可触发的提示模板 |
-
-不要把所有东西都做成 tool。
-能作为上下文读取的，用 resource；能作为固定任务入口的，用 prompt；真的需要执行动作的，才做 tool。
-
-## Tools 内部细节
-
-### `tools/list`
-
-Client 拉取工具列表：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "method": "tools/list"
-}
-```
-
-Server 返回工具定义：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "result": {
-    "tools": [
-      {
-        "name": "get_weather",
-        "title": "Get Weather",
-        "description": "Get current weather for a location.",
-        "inputSchema": {
-          "type": "object",
-          "properties": {
-            "location": {
-              "type": "string"
-            }
-          },
-          "required": ["location"]
-        }
-      }
-    ]
-  }
-}
-```
-
-Host 再把它转成模型可见工具：
-
-```ts
-function toModelTool(tool: McpTool) {
-  return {
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.inputSchema
-  }
-}
-```
-
-### `tools/call`
-
-调用工具：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 3,
-  "method": "tools/call",
-  "params": {
-    "name": "get_weather",
-    "arguments": {
-      "location": "Shanghai"
-    }
-  }
-}
-```
-
-返回结果：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 3,
-  "result": {
-    "content": [
-      {
-        "type": "text",
-        "text": "Shanghai: cloudy, 21°C"
-      }
-    ],
-    "isError": false
-  }
-}
-```
-
-工具失败有两种：
-
-| 类型 | 表达方式 | 该不该回填给模型 |
-| --- | --- | --- |
-| 协议错误 | JSON-RPC `error` | 通常少回填，偏系统问题 |
-| 工具执行错误 | `result.isError: true` | 应该回填，模型可能能自我修正 |
-
-例如参数业务不合法，更适合：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 4,
-  "result": {
-    "content": [
-      {
-        "type": "text",
-        "text": "location is required"
-      }
-    ],
-    "isError": true
-  }
-}
-```
-
-未知 method、非法 JSON-RPC、请求结构错误，才走 JSON-RPC `error`。
-
-### `notifications/tools/list_changed`
-
-如果 Server 声明了 `tools.listChanged`，工具列表变化时可以发通知：
-
-```json
-{
-  "jsonrpc": "2.0",
-  "method": "notifications/tools/list_changed"
-}
-```
-
-Host 收到后要刷新工具缓存。
-否则模型看到的工具 schema 可能已经过期。
-
-## 传输层总览
-
-现在重点来了：MCP 的“协议消息”是 JSON-RPC，但 JSON-RPC 要通过某种传输层发送。
-
-常见有 3 种：
-
-| 传输 | 状态 | 适合场景 |
-| --- | --- | --- |
-| `stdio` | 标准传输 | 本地工具、本地插件、子进程 Server |
-| `Streamable HTTP` | 标准传输 | 远程 MCP Server、云服务、多客户端 |
-| `HTTP + SSE` | legacy | 兼容旧 Server，不建议新实现优先选 |
-
-很多文章会把 `SSE` 和 `Streamable HTTP` 混在一起讲。这里要分开：
-
-- 旧 `HTTP + SSE`：两个端点，一个 SSE 收消息，一个 POST 发消息。
-- 新 `Streamable HTTP`：一个 MCP endpoint，同时支持 POST 和 GET；响应可以是 JSON，也可以是 SSE 流。
-
-## `stdio` 传输
-
-`stdio` 是最适合本地 MCP Server 的方式。
-
-### 连接模型
-
-```text
-Host process
-  └─ spawn MCP Server process
-       ├─ stdin  <- client writes JSON-RPC
-       ├─ stdout -> server writes JSON-RPC
-       └─ stderr -> server writes logs
-```
-
-Client 启动一个子进程：
-
-```ts
-import { spawn } from 'node:child_process'
-import readline from 'node:readline'
-
-const child = spawn('node', ['server.js'], {
-  cwd: workspaceRoot,
-  env: {
-    ...process.env,
-    MCP_WORKSPACE: workspaceRoot
-  },
-  stdio: ['pipe', 'pipe', 'pipe']
-})
-```
-
-发送消息：
-
-```ts
-function send(message: unknown) {
-  child.stdin.write(`${JSON.stringify(message)}\n`)
-}
-```
-
-接收消息：
-
-```ts
-const lines = readline.createInterface({
-  input: child.stdout
-})
-
-lines.on('line', (line) => {
-  const message = JSON.parse(line)
-  handleIncomingMessage(message)
-})
-```
-
-### `stdio` 的硬规则
-
-| 规则 | 原因 |
-| --- | --- |
-| 每条 JSON-RPC 消息一行 | newline 是消息分隔符 |
-| stdout 只能写 MCP 消息 | Host 会按 JSON-RPC 解析 stdout |
-| 日志必须写 stderr | 避免污染协议流 |
-| 不要在消息里嵌入原始换行分隔多条消息 | 会破坏 framing |
-| Host 要监听进程退出 | Server 挂了要清理 pending request |
-
-Server 如果这样写日志，会出事：
-
-```ts
-console.log('server started')
-```
-
-因为 `console.log` 默认走 stdout，会被 Host 当成 JSON-RPC 解析。应该写：
-
-```ts
-console.error('server started')
-```
-
-### `stdio` 的优点
-
-- 不需要开放端口。
-- 不需要 HTTP 鉴权。
-- 生命周期跟 Host 绑定。
-- 很适合文件系统、Git、本地命令这类本地能力。
-
-### `stdio` 的缺点
-
-- 不适合多客户端共享。
-- Server 崩溃会直接影响当前连接。
-- 远程部署不方便。
-- 权限主要靠 Host 的启动参数、环境变量和本地沙箱。
-
-## `Streamable HTTP` 传输
-
-`Streamable HTTP` 是现在远程 MCP Server 的主线。
-
-它的核心是一个 MCP endpoint，例如：
-
-```text
-https://example.com/mcp
-```
-
-这个 endpoint 同时支持：
-
-- `POST`：客户端给服务端发送 JSON-RPC 消息。
-- `GET`：客户端打开服务端到客户端的 SSE 流。
-- `DELETE`：客户端结束 session，服务端可选择支持。
-
-## `Streamable HTTP`：POST 怎么发
-
-Client 每次发送 JSON-RPC 消息，都发一个新的 HTTP POST：
-
-```http
-POST /mcp HTTP/1.1
-Accept: application/json, text/event-stream
-Content-Type: application/json
-MCP-Protocol-Version: 2025-11-25
-MCP-Session-Id: session_abc
-
-{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"get_weather","arguments":{"location":"Shanghai"}}}
-```
-
-注意：
-
-- `Accept` 要同时包含 `application/json` 和 `text/event-stream`。
-- body 是单个 JSON-RPC request、response 或 notification。
-- 初始化后的 HTTP 请求要带 `MCP-Protocol-Version`。
-- 如果 Server 建立了 session，后续请求要带 `MCP-Session-Id`。
-
-Server 对 POST 的响应分两类。
-
-### 返回普通 JSON
-
-适合短请求：
-
-```http
-HTTP/1.1 200 OK
-Content-Type: application/json
-
-{"jsonrpc":"2.0","id":10,"result":{"content":[{"type":"text","text":"..."}],"isError":false}}
-```
-
-### 返回 SSE 流
-
-适合长任务，或者 Server 需要在最终 response 前插入通知 / 请求：
-
-```http
-HTTP/1.1 200 OK
-Content-Type: text/event-stream
-
-id: stream_1:0
-data:
-
-id: stream_1:1
-event: message
-data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":0.5}}
-
-id: stream_1:2
-event: message
-data: {"jsonrpc":"2.0","id":10,"result":{"content":[{"type":"text","text":"done"}],"isError":false}}
-
-```
-
-这里 SSE 里承载的 `data` 仍然是 JSON-RPC 消息。
-所以不要把 `event: message` 当成业务事件类型。真正的 MCP 语义在 `data.method` 或 `data.result` 里。
-
-## `Streamable HTTP`：GET SSE 怎么用
-
-Client 也可以主动发 GET 打开一个服务端到客户端的 SSE 通道：
-
-```http
-GET /mcp HTTP/1.1
-Accept: text/event-stream
-MCP-Protocol-Version: 2025-11-25
-MCP-Session-Id: session_abc
-```
-
-Server 可以在这个流里发：
-
-- notifications
-- server-to-client requests
-
-但有一条很重要：
-
-**GET SSE 流里不要随便发某个 POST 请求的 response，除非是在恢复之前断开的流。**
-
-也就是说：
-
-- POST 请求对应的 response，通常走这个 POST 的 HTTP response。
-- GET SSE 是额外的 server-to-client 通道。
-
-## `Streamable HTTP`：Session
-
-如果 Server 想维护状态，可以在初始化响应里返回 session id：
-
-```http
-HTTP/1.1 200 OK
-Content-Type: application/json
-MCP-Session-Id: session_abc
-
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}
-```
-
-Client 后续所有请求都带：
-
-```http
-MCP-Session-Id: session_abc
-```
-
-常见规则：
-
-- 没带必需 session，Server 可以返回 `400`。
-- session 过期或无效，Server 可以返回 `404`。
-- Client 收到带 session 的 `404`，应该重新初始化。
-- 不再需要 session，可以用 `DELETE /mcp` 请求结束。
-
-这会影响部署：
-
-- Stateless 模式更容易水平扩展。
-- Stateful 模式需要 session 存储或粘性会话。
-
-## `Streamable HTTP`：恢复和重投
-
-SSE 事件可以带 `id`：
-
-```text
-id: stream_1:42
-event: message
-data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":0.8}}
-
-```
-
-连接断开后，Client 可以用 `Last-Event-ID` 恢复：
-
-```http
-GET /mcp HTTP/1.1
-Accept: text/event-stream
-Last-Event-ID: stream_1:42
-MCP-Session-Id: session_abc
-```
-
-Server 如果保存了事件历史，可以从这个 cursor 后面继续发。
-注意不要把别的 stream 上的消息重放到当前 stream。
-
-还有一个实现细节：断线不等于取消。
-如果要取消请求，Client 应该发 MCP 的取消通知，而不是只断开 HTTP 连接。
-
-## 旧 `HTTP + SSE` 传输
-
-旧版 MCP 使用 `HTTP + SSE`，它和 `Streamable HTTP` 不一样。
-
-### 旧模式的连接模型
-
-```text
-GET /sse
-  <- server sends endpoint event
-
-POST /message?sessionId=...
-  -> client sends JSON-RPC
-
-SSE stream
-  <- server sends JSON-RPC responses / notifications
-```
-
-Client 先连 SSE endpoint：
-
-```http
-GET /sse HTTP/1.1
-Accept: text/event-stream
-```
-
-Server 先发一个 endpoint 事件，告诉 Client 后续往哪里 POST：
-
-```text
-event: endpoint
-data: /message?sessionId=session_abc
-
-```
-
-Client 后续把 JSON-RPC 发到这个 endpoint：
-
-```http
-POST /message?sessionId=session_abc HTTP/1.1
-Content-Type: application/json
-
-{"jsonrpc":"2.0","id":1,"method":"tools/list"}
-```
-
-Server 再通过最开始那条 SSE stream 把响应推回来：
-
-```text
-event: message
-data: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}
-
-```
-
-### 为什么它现在是 legacy
-
-主要问题：
-
-- 需要两个 endpoint。
-- 请求和响应不在同一个 HTTP request / response 里。
-- 客户端发 POST 后，真正结果从另一条 SSE 连接回来。
-- 更依赖服务端保存 session 状态。
-- 对负载均衡、回压、断线恢复都更麻烦。
-
-所以新实现优先用 `Streamable HTTP`。
-旧 `HTTP + SSE` 主要用于兼容老客户端和老 Server。
-
-## 传输选择
-
-| 场景 | 推荐 |
-| --- | --- |
-| 本地文件、Git、本地命令 | `stdio` |
-| IDE 插件启动本地 Server | `stdio` |
-| 远程数据库、云服务、企业 API | `Streamable HTTP` |
-| 多客户端共享同一个 Server | `Streamable HTTP` |
-| 要兼容旧 MCP Server | 先探测 `Streamable HTTP`，失败再 fallback 到旧 `HTTP + SSE` |
-
-一个比较稳的探测顺序：
-
-```text
-1. 对用户给的 URL 发 POST initialize
-2. 如果成功：按 Streamable HTTP 使用
-3. 如果返回 400 / 404 / 405：尝试 GET SSE
-4. 如果收到 endpoint event：按旧 HTTP + SSE 使用
-```
-
-## Host 侧最小结构
-
-Host 里最好抽一个 transport 接口：
+为了不让业务代码和具体传输方式耦合，Host 侧一定要抽出一层极简的 `McpTransport` 接口，让 `McpClientSession` 只依赖抽象传输：
 
 ```ts
 export type TransportMessageHandler = (message: unknown) => void
@@ -735,11 +105,7 @@ export interface McpTransport {
   send(message: unknown): Promise<void>
   close(): Promise<void>
 }
-```
 
-然后 MCP Client 只依赖 transport：
-
-```ts
 export class McpClientSession {
   private nextId = 1
   private readonly pending = new Map<number, PendingRequest>()
@@ -753,13 +119,6 @@ export class McpClientSession {
 
   async request<T>(method: string, params?: unknown): Promise<T> {
     const id = this.nextId++
-    const message = {
-      jsonrpc: '2.0',
-      id,
-      method,
-      params
-    }
-
     const promise = new Promise<T>((resolve, reject) => {
       this.pending.set(id, {
         resolve: (value) => resolve(value as T),
@@ -769,28 +128,20 @@ export class McpClientSession {
       })
     })
 
-    await this.transport.send(message)
+    await this.transport.send({ jsonrpc: '2.0', id, method, params })
     return promise
   }
 
   async notify(method: string, params?: unknown) {
-    await this.transport.send({
-      jsonrpc: '2.0',
-      method,
-      params
-    })
+    await this.transport.send({ jsonrpc: '2.0', method, params })
   }
 
   private async initialize() {
     await this.request('initialize', {
       protocolVersion: '2025-11-25',
       capabilities: {},
-      clientInfo: {
-        name: 'my-host',
-        version: '1.0.0'
-      }
+      clientInfo: { name: 'my-host', version: '1.0.0' }
     })
-
     await this.notify('notifications/initialized')
   }
 
@@ -798,148 +149,15 @@ export class McpClientSession {
     if ('id' in message && ('result' in message || 'error' in message)) {
       const pending = this.pending.get(message.id)
       if (!pending) return
-
       this.pending.delete(message.id)
-
-      if (message.error) {
+      if ('error' in message) {
         pending.reject(new Error(message.error.message))
       } else {
         pending.resolve(message.result)
       }
-
-      return
     }
-
-    if (message.method) {
-      this.handleServerMethod(message)
-    }
-  }
-
-  private handleServerMethod(message: any) {
-    if (message.method === 'notifications/tools/list_changed') {
-      // refresh tools/list cache
-      return
-    }
-
-    // handle server-to-client requests or notifications here
   }
 }
 ```
 
-这样 `stdio` 和 `Streamable HTTP` 只是 transport 实现不同，上层 request / response 对齐逻辑不用改。
-
-## Agent Loop 不是 MCP 的一部分
-
-MCP 到 `tools/call` 就结束了吗？对协议来说差不多；对 Agent 来说还没有。
-
-Host 还要做：
-
-```text
-用户输入
-  -> 组装模型上下文
-  -> 注入可见工具 schema
-  -> 模型提出 tool call
-  -> Host 做权限判断
-  -> MCP Client 发 tools/call
-  -> Server 返回 result
-  -> Host 裁剪 / 归一化 result
-  -> 回填给模型
-  -> 模型继续推理或最终回答
-```
-
-所以 MCP Server 暴露了 `delete_file`，不代表模型就应该直接执行。
-敏感工具确认、路径边界、审计日志都在 Host 这一侧做。
-
-## 内部实现最容易漏的点
-
-### 1. stdout 污染
-
-`stdio` Server 只要往 stdout 打一行普通日志，协议就可能炸。
-
-### 2. HTTP header 不完整
-
-`Streamable HTTP` 请求要认真处理：
-
-- `Accept`
-- `Content-Type`
-- `MCP-Protocol-Version`
-- `MCP-Session-Id`
-- `Last-Event-ID`
-
-### 3. 把旧 SSE 当成新 HTTP
-
-旧 `HTTP + SSE` 是 `/sse` + `/message`。
-新 `Streamable HTTP` 是单 MCP endpoint 支持 POST / GET。
-
-### 4. 断线当取消
-
-SSE 断开可能只是网络问题。
-取消工具调用要显式发取消通知。
-
-### 5. 工具缓存不刷新
-
-Server 发 `notifications/tools/list_changed` 后，Host 要重新拉 `tools/list`。
-
-### 6. 工具结果原样塞给模型
-
-MCP 的 tool result 可能很大。Host 要做摘要、裁剪、结构化和安全过滤。
-
-### 7. 忽略 server-to-client 请求
-
-MCP 不只是 client 调 server。Server 也可能向 client 发请求，例如采样、补充用户输入、读取 roots 等能力。
-Host 要么支持，要么明确返回错误，不要静默丢掉。
-
-### 8. 没有超时和清理
-
-pending request 要有超时。Transport close 时，要 reject 所有 pending request。
-
-## 安全边界
-
-### 本地 `stdio`
-
-重点是：
-
-- 子进程启动命令是否可信
-- 工作目录是否受控
-- 环境变量里有没有敏感信息
-- Server 能访问哪些文件和命令
-- stderr 日志会不会泄露密钥
-
-### 远程 HTTP
-
-重点是：
-
-- 校验 `Origin`
-- 本地 HTTP Server 只绑定 `127.0.0.1`
-- 做认证和授权
-- 管好 `MCP-Session-Id`
-- 对工具调用做 rate limit
-- 对工具输入输出做校验和脱敏
-
-MCP 协议提供连接方式，不自动提供权限模型。
-
-## 推荐落地顺序
-
-如果自己写 Host，建议按这个顺序：
-
-1. 先写 JSON-RPC pending map。
-2. 抽象 `McpTransport`。
-3. 实现 `stdio` transport。
-4. 实现 `initialize` / `initialized`。
-5. 实现 `tools/list` 和工具缓存。
-6. 把 MCP tools 转成模型可见 schema。
-7. 实现 `tools/call`。
-8. 把 tool result 归一化后回填给模型。
-9. 补 `notifications/tools/list_changed`。
-10. 再实现 `Streamable HTTP`。
-11. 最后考虑旧 `HTTP + SSE` 兼容。
-
-不要第一步就写 Agent Loop。
-先把 MCP Client 会话层写稳，再把它接进 Agent。
-
-## 参考
-
-- [MCP Transports 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
-- [MCP Lifecycle 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
-- [MCP Tools 2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
-- [MCP Transports 2024-11-05](https://modelcontextprotocol.io/specification/2024-11-05/basic/transports)
+拆开看这个设计的美感：`McpClientSession` 完全不知道底层跑的是 `stdio` 管道还是 `Streamable HTTP`，它只管递增 `nextId`、把回调存入 `pending` Map、在收到带相同 `id` 的响应时精准 `resolve` 或 `reject` 并清理 Map（真实生产环境还需补上单次请求超时清理和断连全量 reject 兜底）。这样只要替换 `McpTransport` 的实现类，整套协议握手、工具发现和调用逻辑都能无缝复用。

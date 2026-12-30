@@ -5,112 +5,79 @@ sidebarTitle: 索引原理与回表
 
 # MySQL 索引原理与回表
 
-索引不是“让 SQL 变快”的魔法。
+索引不是让 SQL 凭空变快的魔法，它的本质是**用额外的有序数据结构，把原本需要扫描整张表的数据量，压缩到只需要读取寥寥几个磁盘数据页**。
 
-索引的本质是：用额外的数据结构，减少 MySQL 为了找到目标行需要扫描的数据量。
+在 InnoDB 存储引擎里，吃透索引原理只要牢牢抓住两条铁律：
 
-在 InnoDB 里，理解索引要先抓住两件事：
+- **主键索引 = 聚簇索引（Clustered Index）**：B+Tree 的叶子节点直接存**整行完整数据**。
+- **二级索引 = 非主键索引（Secondary Index）**：B+Tree 的叶子节点只存**索引列的值 + 对应的主键值**。
 
-```text
-主键索引 = 聚簇索引，叶子节点存整行数据。
-二级索引 = 非主键索引，叶子节点存索引列 + 主键值。
-```
+后面讲到的回表、覆盖索引、主键长度影响、延迟关联，全部是从这两条底层事实推导出来的。
 
-## 索引的作用
+## 索引带来的收益与代价
 
-| 作用 | 说明 |
+| 作用 | 底层收益 |
 | --- | --- |
-| 减少扫描行数 | 从全表扫描变成按索引定位 |
-| 支撑排序 | `ORDER BY` 命中索引顺序时可以少排序 |
-| 支撑分组 | `GROUP BY` 命中索引时可以减少临时表 |
-| 保证唯一性 | `UNIQUE` 索引保证业务唯一约束 |
-| 覆盖查询 | 查询列都在索引里时，不需要回表 |
-| 加速关联 | join 条件列有索引时减少嵌套循环成本 |
+| 减少扫描行数 | 从全表顺序扫描（$O(N)$）变成 B+Tree 对数级定位（通常 3~4 次页读） |
+| 支撑排序 | `ORDER BY` 顺序与索引一致时直接按序读取，免去 `Using filesort` |
+| 支撑分组 | `GROUP BY` 命中索引顺序时可减少临时表创建 |
+| 保证唯一性 | `UNIQUE` 索引在写入时由存储引擎强制校验业务唯一性 |
+| 覆盖查询 | 查询所需列全部在索引叶子节点中时，彻底省去回表 |
+| 加速关联 | `JOIN` 被驱动表的关联列有索引时，避免嵌套循环退化为全表扫描 |
 
-索引同时也有成本：
+对应的五项维护代价同样真实：占额外磁盘与 Buffer Pool 内存；每次 `INSERT` / `DELETE` 都要同步修改所有相关索引树；更新索引列可能引发 **B+Tree 页分裂（Page Split）** 与随机 I/O；索引过多会明显拖慢写入吞吐；候选索引太多时，优化器选错索引的概率也会上升。
 
-- 占磁盘空间。
-- 写入时要维护索引。
-- 更新索引列会增加页分裂和随机 IO。
-- 索引太多会拖慢 `INSERT` / `UPDATE` / `DELETE`。
-- 优化器可能选错索引，需要统计信息和 SQL 形态配合。
+## MySQL 常见的索引数据结构
 
-## MySQL 常见索引数据结构
+不要以为 MySQL 只有一种索引结构，不同引擎和用途底层用的数据结构并不一样：
 
-不要把“MySQL 索引”只理解成一种结构。
-
-常见结构大致是：
-
-| 索引类型 | 常见结构 | 典型场景 |
+| 索引类型 | 底层结构 | 典型场景 |
 | --- | --- | --- |
-| InnoDB 普通索引 | B+Tree | 主键、唯一索引、普通索引、联合索引 |
-| InnoDB FULLTEXT | 倒排索引 | 文本分词检索 |
-| SPATIAL 索引 | R-Tree | 空间数据 |
-| MEMORY hash index | Hash | 内存表等值查询 |
+| InnoDB 普通/主键/唯一/联合索引 | B+Tree | 绝大多数在线业务表（`engine = InnoDB`） |
+| InnoDB `FULLTEXT` | 倒排索引 | 轻量文本分词检索 |
+| `SPATIAL` 空间索引 | R-Tree | 地理坐标、多边形空间范围查询 |
+| `MEMORY` 引擎 Hash 索引 | 哈希表 | 内存表纯等值查询（不支持范围和排序） |
 
-日常后端项目里，说 MySQL 索引结构，通常重点说 InnoDB 的 B+Tree。
+日常业务表几乎清一色使用 `engine = InnoDB`，因此我们讨论的索引底层几乎都围绕 **InnoDB 的 B+Tree** 展开。
 
-因为大多数业务表都是：
+## 为什么 InnoDB 选择 B+Tree 而不是二叉树或 B 树
 
-```sql
-engine = InnoDB
-```
+磁盘数据库优化的核心指标不是“内存里比较了多少次”，而是**磁盘 I/O（数据页访问）的次数**。InnoDB 与磁盘交互的最小单位是**页（Page），默认大小为 16KB**。
 
-而 InnoDB 的主键索引、唯一索引、普通索引、联合索引都围绕 B+Tree 展开。
+如果用红黑树或 AVL 二叉树，每个节点只能分 2 个叉，存 1000 万行数据树高会超过 23 层，意味着查一行最坏要读 23 次磁盘页，性能完全不可接受。因此必须用**多叉平衡树**把树压矮。
 
-## InnoDB 为什么常用 B+Tree
+<NoteTree :nodes="[
+  {
+    name: 'InnoDB B+Tree 逻辑层级（单页 16KB）',
+    children: [
+      {
+        name: 'Root Page（根节点页，常驻内存）',
+        note: '只存索引键 Key + 6 字节子节点页号指针，扇出可达上千',
+        children: [
+          {
+            name: 'Internal Page（非叶子索引页）',
+            note: '同样只存 Key + 页指针，不存整行数据，保证树高通常仅 3~4 层',
+            children: [
+              { name: 'Leaf Page（叶子数据页，彼此用双向链表相连）', note: '聚簇索引存完整行数据；二级索引存索引列 + 主键值' }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]" />
 
-InnoDB 普通索引使用 B+Tree 结构。
+那为什么同样是多叉树，InnoDB 选 **B+Tree** 而不是 **B 树**？核心差距体现在三点：
 
-它适合数据库的原因：
-
-- 多叉树高度低，减少磁盘 IO。
-- 节点按 key 有序，支持范围查询。
-- 叶子节点之间有链表，适合顺序扫描。
-- 查询、排序、范围查都能兼顾。
-
-简化结构：
-
-```text
-root page
-  -> internal page
-      -> leaf page
-          -> key + row data / primary key
-```
-
-不要把 MySQL 索引理解成普通二叉树。
-
-磁盘数据库关心的是页访问次数，不是单纯比较次数。
-
-## B 树和 B+Tree 的区别
-
-简单来说：
-
-```text
-数据库索引更偏向 B+Tree，因为它更适合磁盘页、范围查询和顺序扫描。
-```
-
-对比：
-
-| 点 | B 树 | B+Tree |
+| 对比维度 | B 树 | B+Tree |
 | --- | --- | --- |
-| 数据存放 | 内部节点和叶子节点都可能存数据 | 真实数据主要在叶子节点 |
-| 内部节点 | 存 key，也可能存 row data | 只存 key 和指针，能放更多 key |
-| 树高度 | 同样数据量下可能更高 | 分叉更多，树高度更低 |
-| 等值查询 | 命中内部节点可能直接返回 | 一般走到叶子节点 |
-| 范围查询 | 需要中序遍历，复杂一些 | 叶子节点有序链表，天然适合范围扫描 |
-| 磁盘 IO | 内部节点存数据会降低 fanout | 内部节点更小，减少页访问 |
+| 真实数据存放位置 | 非叶子节点和叶子节点都存整行数据 | 只有叶子节点存真实数据，非叶子节点只存 Key 和页指针 |
+| 单页扇出（Fanout） | 整行数据占满 16KB 页，单页放不了几个 Key | 单条“8 字节 bigint Key + 6 字节页指针”仅 14 字节，16KB 一页能存约 **1170 个指针** |
+| 树高与磁盘 I/O | 扇出小导致树更高，磁盘页读取次数更多 | 3 层 B+Tree 就能轻松存下 **2000 万级** 数据（$1170 \times 1170 \times 16 \approx 2190\text{ 万}$，假设每行 1KB） |
+| 等值查询稳定性 | 命中上层节点可提前返回，查询耗时波动大 | 每次都走到叶子节点，I/O 次数高度稳定 |
+| 范围查询与排序 | 需要在树间做复杂的中序回溯遍历 | 叶子节点按 Key 有序且通过**双向链表**串联，定位起点后顺着链表顺序扫即可 |
 
-为什么 B+Tree 更适合 MySQL：
-
-```text
-一页通常是固定大小。
-内部节点不存整行数据，就能放更多 key。
-key 越多，分叉越多，树越矮。
-树越矮，磁盘 IO 越少。
-```
-
-范围查询也更自然：
+看一条按时间区间查订单的 SQL：
 
 ```sql
 select *
@@ -119,147 +86,44 @@ where create_time >= '2026-06-01'
   and create_time < '2026-06-02';
 ```
 
-B+Tree 可以先定位到第一个满足条件的叶子节点，再沿着叶子链表向后扫。
+在 B+Tree 里，InnoDB 只需要从根节点向下定位到第一个 `create_time >= '2026-06-01'` 的叶子记录，然后顺着叶子页的双向链表一路向后扫，直到遇到 `>= '2026-06-02'` 停下。这种物理结构天然契合等值查询、范围查询、排序、分页以及联合索引的最左前缀匹配。
 
-这就是它适合：
+## 聚簇索引、二级索引与“回表”的真实成本
 
-- 等值查询。
-- 范围查询。
-- 排序。
-- 分页。
-- 联合索引最左前缀。
+### 聚簇索引（Clustered Index）
 
-的原因。
+每张 InnoDB 表**必定有且只有一棵聚簇索引**，它的确定规则严格按优先级走：
 
-## 聚簇索引
+1. 表定义了 `PRIMARY KEY`，直接拿主键作为聚簇索引。
+2. 没有主键，选第一个**所有列均声明为 `NOT NULL` 的 `UNIQUE` 索引**。
+3. 两者都没有，InnoDB 会在内部悄悄生成一个 6 字节的隐藏自增列 `DB_ROW_ID` 作为聚簇索引。
 
-InnoDB 表一定有聚簇索引。
+因为聚簇索引的叶子节点直接存了整行记录（如 `id=1001` 对应的 `name`、`age`、`status`、`create_time` 全在同一条叶子记录里），所以按主键查询 `SELECT * FROM user WHERE id = 1001;` 走一次 B+Tree 定位就能直接把整行带回来。
 
-选择顺序：
+### 二级索引与回表（Back to Table）
 
-```text
-1. 如果有 PRIMARY KEY，用主键作为聚簇索引。
-2. 如果没有主键，用第一个所有列 NOT NULL 的 UNIQUE 索引。
-3. 如果都没有，InnoDB 生成隐藏 row id。
-```
+聚簇索引之外的所有索引（普通索引、联合索引、唯一索引）统称为**二级索引**。它们的叶子节点不存整行数据，只存 **“索引列值 + 主键值”**。
 
-聚簇索引叶子节点存整行数据：
-
-```text
-PRIMARY KEY(id)
-
-叶子节点：
-id = 1001
-name = "Alice"
-age = 20
-status = 1
-create_time = ...
-```
-
-所以通过主键查很快：
+比如在 `orders` 表建了单列索引 `CREATE INDEX idx_order_user_id ON orders(user_id);`，再执行：
 
 ```sql
-SELECT * FROM user WHERE id = 1001;
-```
-
-一次走到主键索引叶子节点，就拿到整行。
-
-## 二级索引
-
-二级索引叶子节点不存整行。
-
-它存：
-
-```text
-二级索引列 + 主键值
-```
-
-例如：
-
-```sql
-CREATE INDEX idx_user_status ON user(status);
-```
-
-二级索引叶子节点类似：
-
-```text
-status = 1, id = 1001
-status = 1, id = 1002
-status = 2, id = 1003
-```
-
-如果查询：
-
-```sql
-SELECT * FROM user WHERE status = 1;
-```
-
-流程：
-
-```text
-1. 走 idx_user_status 找到 id。
-2. 再拿 id 去主键聚簇索引查整行。
-```
-
-第二步就是回表。
-
-## 什么是回表
-
-回表是指：
-
-```text
-通过二级索引找到主键后，再回到主键索引查整行数据。
-```
-
-示例：
-
-```sql
-CREATE INDEX idx_order_user_id ON orders(user_id);
-
 SELECT id, user_id, order_no, amount
 FROM orders
 WHERE user_id = 10086;
 ```
 
-如果 `idx_order_user_id` 里只有 `user_id`，叶子节点只带 `user_id + id`。
+`idx_order_user_id` 的叶子节点里只有 `(user_id, id)`，没有 `order_no` 和 `amount`。InnoDB 必须走两趟索引树：
 
-`order_no`、`amount` 不在索引里。
+<NoteFlow :steps="[
+  { title: '1. 查二级索引树', desc: '在 idx_order_user_id 中定位所有 user_id = 10086 的叶子记录，拿到对应的主键 id 列表。' },
+  { title: '2. 回表查聚簇索引', desc: '拿着每一个主键 id，重新去 PRIMARY KEY 聚簇索引里定位整行，取出 order_no 和 amount。' }
+]" />
 
-MySQL 必须：
+第二步就叫**回表**。回表慢的根源不只是“多查了一棵树”，而是**随机 I/O 放大**：在二级索引里，`user_id = 10086` 的记录是紧挨着顺序存放的，但它们对应的主键 `id` 可能是散落在聚簇索引不同数据页里的（如 105、8821、40912）。如果只命中 10 行，回表微不足道；如果命中 10 万行，就需要做 10 万次离散的主键树查找与随机页读取，一旦 Buffer Pool 装不下，磁盘随机 I/O 会直接把接口拖垮（MySQL 虽有 MRR 多范围读优化可先对主键排序再批量回表，但根本开销依然存在）。
 
-```text
-idx_order_user_id
-  -> 找到 id
-  -> PRIMARY KEY(id)
-  -> 拿 order_no、amount
-```
+## 覆盖索引与减少回表的五种手段
 
-这就是回表。
-
-## 回表为什么慢
-
-回表慢不在于“多查一次”这么简单。
-
-关键是：
-
-- 二级索引扫描可能命中很多行。
-- 每一行都要去主键索引查。
-- 主键查可能是随机 IO。
-- 回表次数多时，成本会很高。
-
-如果二级索引命中 10 行，回表不明显。
-
-如果命中 10 万行，回表会很痛。
-
-## 覆盖索引
-
-覆盖索引是指：
-
-```text
-查询需要的列都能从索引里拿到，不需要回表。
-```
-
-例如：
+如果一条查询需要的**所有列**都能在二级索引的叶子节点里直接拿到（记住二级索引叶子节点天然自带主键列），InnoDB 就完全不需要再去查聚簇索引，这就是**覆盖索引（Covering Index）**。
 
 ```sql
 CREATE INDEX idx_order_user_status_no
@@ -271,47 +135,23 @@ WHERE user_id = 10086
   AND status = 1;
 ```
 
-查询列：
+此时跑 `EXPLAIN`，在 `Extra` 列里能看到 **`Using index`**，这就是覆盖索引生效的明确信号。工程上减少回表通常靠五招组合：
 
-```text
-user_id
-status
-order_no
-```
+### 1. 杜绝 `SELECT *`
 
-都在联合索引里。
-
-MySQL 不需要回主键索引拿整行。
-
-`EXPLAIN` 的 `Extra` 里常见：
-
-```text
-Using index
-```
-
-表示使用了覆盖索引。
-
-## 如何减少回表
-
-### 1. 不要 `SELECT *`
-
-只查业务需要的列。
+只查业务真正要展示的列，查的列越少，命中覆盖索引的概率越大，网络传输和内存拷贝也越轻：
 
 ```sql
--- 差
+-- 差：必定回表，且传输大量无用列
 SELECT * FROM orders WHERE user_id = 10086;
 
--- 好
+-- 好：只取列表展示所需的轻量字段
 SELECT id, order_no, status
 FROM orders
 WHERE user_id = 10086;
 ```
 
-查的列越少，越容易被索引覆盖。
-
-### 2. 建联合索引覆盖高频查询
-
-高频查询：
+### 2. 为高频核心查询设计覆盖联合索引
 
 ```sql
 SELECT id, order_no, status
@@ -319,34 +159,27 @@ FROM orders
 WHERE user_id = ?
 ORDER BY create_time DESC
 LIMIT 20;
-```
 
-可以考虑：
-
-```sql
+-- 将展示列追加到索引末尾形成覆盖
 CREATE INDEX idx_order_user_time_cover
 ON orders(user_id, create_time, id, order_no, status);
 ```
 
-注意：覆盖索引不是把所有字段都塞进去。
-
-只覆盖高频、稳定、收益明显的查询。
+注意克制：不要把十几个字段全塞进联合索引，只在高频、稳定、回表代价明显的核心查询上做覆盖。
 
 ### 3. 用延迟关联优化深分页
 
-差：
+深分页 `LIMIT 100000, 20` 之所以慢，是因为如果直接 `SELECT *`，前 10 万条被丢弃的数据也全做了回表。改成**延迟关联**，先让子查询在覆盖索引里只拿 20 个 `id`，外层再回表 20 次：
 
 ```sql
+-- 优化前：回表 100020 次，扔掉前 100000 行
 SELECT *
 FROM orders
 WHERE user_id = 10086
 ORDER BY create_time DESC
 LIMIT 100000, 20;
-```
 
-优化：
-
-```sql
+-- 优化后：子查询纯走覆盖索引拿 20 个主键，最终仅回表 20 次
 SELECT o.*
 FROM orders o
 JOIN (
@@ -358,147 +191,40 @@ JOIN (
 ) t ON o.id = t.id;
 ```
 
-子查询只走索引拿 id，最后只回表 20 行。
+### 4. 控制主键长度
 
-### 4. 主键不要太长
+因为**所有二级索引的叶子节点都要存一份主键值**，如果主键选了 36 字节的 UUID 或长字符串，整张表的每一棵二级索引都会成倍膨胀，单页能存的索引项变少，B+Tree 树高增加，Buffer Pool 命中率下降。因此内部主键坚持用 8 字节 `BIGINT`（自增或雪花 ID），业务唯一编号另建唯一索引。
 
-InnoDB 二级索引叶子节点会存主键值。
+### 5. 避免给低选择性列单独建索引
 
-如果主键很长，所有二级索引都会变大。
-
-例如用很长的字符串做主键，会让二级索引膨胀。
-
-工程里常用：
-
-- `BIGINT` 自增或雪花 id。
-- 短且稳定的业务唯一键另建唯一索引。
-
-### 5. 控制低选择性索引
-
-例如：
-
-```sql
-status TINYINT
-```
-
-如果只有 0、1、2 三个值，单独给 `status` 建索引通常收益不高。
-
-可以放进联合索引：
+像 `status TINYINT` 这种只有 0、1、2 三个枚举值的字段，单列索引过滤性极差，很容易命中全表三分之一以上的数据，优化器会认为回表成本高于全表扫描而直接放弃它。正确做法是把它放进联合索引里，让高选择性的 `user_id` 排在前面收敛数据：
 
 ```sql
 CREATE INDEX idx_order_user_status_time
 ON orders(user_id, status, create_time);
 ```
 
-让高选择性列在前。
+## 联合索引的有序性与范围截断
 
-## 联合索引怎么理解
+联合索引 `idx_user_status_time(user_id, status, create_time)` 在 B+Tree 叶子节点里的排序规则非常直观：**先按 `user_id` 排；`user_id` 相同再按 `status` 排；`status` 也相同再按 `create_time` 排**。
 
-联合索引：
+正因为这种分级字典序，才有了**最左前缀原则**：
 
-```sql
-CREATE INDEX idx_user_status_time
-ON orders(user_id, status, create_time);
-```
+- `WHERE user_id = ?`、`WHERE user_id = ? AND status = ?`、`WHERE user_id = ? AND status = ? ORDER BY create_time` 都能顺着前缀精准定位。
+- 跳过最左列直接查 `WHERE status = ?` 或 `WHERE create_time > ?`，由于它们在整棵树里不是全局有序的，无法用 B+Tree 做二分定位。
 
-索引顺序可以理解为：
+同样由这种排序结构可以推导出**范围条件截断规律**：如果索引是 `(user_id, create_time, status)`，查询 `WHERE user_id = ? AND create_time > ? AND status = 1`，那么在 `user_id` 固定后，`create_time > ?` 命中的是一段连续区间，在这段区间里 `status` 的值是无序交替出现的，因此 `status` 无法继续用于 B+Tree 定位，只能在扫描过程中借助**索引条件下推（ICP, Index Condition Pushdown）**在引擎层顺带过滤掉不等于 `1` 的记录，再决定是否回表。
 
-```text
-先按 user_id 排序
-user_id 相同再按 status 排序
-status 相同再按 create_time 排序
-```
+所以设计联合索引列顺序时，要综合考量等值条件、范围条件、排序字段、列选择性和查询频率。
 
-能用：
+## 用 `EXPLAIN` 核对底层执行效果
 
-```sql
-WHERE user_id = ?
-WHERE user_id = ? AND status = ?
-WHERE user_id = ? AND status = ? ORDER BY create_time
-```
-
-不一定能充分用：
-
-```sql
-WHERE status = ?
-WHERE create_time > ?
-```
-
-这就是最左前缀原则。
-
-## 范围条件对索引的影响
-
-联合索引中遇到范围条件后，后面的列通常不能继续用于精确定位。
-
-例如：
-
-```sql
-CREATE INDEX idx_user_time_status
-ON orders(user_id, create_time, status);
-
-SELECT *
-FROM orders
-WHERE user_id = ?
-  AND create_time > ?
-  AND status = 1;
-```
-
-`user_id` 能定位。
-
-`create_time > ?` 是范围。
-
-`status` 很可能不能继续用于索引精确过滤，只能在扫描后过滤。
-
-所以联合索引顺序要结合：
-
-- 等值条件。
-- 范围条件。
-- 排序字段。
-- 选择性。
-- 查询频率。
-
-## EXPLAIN 看什么
-
-重点字段：
-
-| 字段 | 关注点 |
+| 字段 | 重点看什么 |
 | --- | --- |
-| `type` | 访问类型，`const`、`ref`、`range` 通常比 `ALL` 好 |
-| `key` | 实际使用的索引 |
-| `rows` | 预估扫描行数 |
-| `filtered` | 过滤比例 |
-| `Extra` | `Using index`、`Using where`、`Using filesort`、`Using temporary` |
+| `type` | 访问级别：`const`、`ref`、`range` 明显优于 `ALL`（全表扫描） |
+| `key` | 优化器最终实际使用的索引名 |
+| `rows` | 预估需要扫描的行数 |
+| `filtered` | 经过存储引擎返回后，在 Server 层再过滤留下的百分比 |
+| `Extra` | 关键信号：`Using index`（覆盖索引）、`Using index condition`（索引条件下推 ICP）、`Using where`、`Using filesort`（额外排序）、`Using temporary`（临时表） |
 
-常见判断：
-
-```text
-Using index：覆盖索引。
-Using index condition：索引条件下推。
-Using filesort：需要额外排序。
-Using temporary：可能用了临时表。
-ALL：全表扫描。
-```
-
-不要只看有没有用索引。
-
-要看扫描多少行、是否回表、是否排序、是否临时表。
-
-## 工程检查清单
-
-- [ ] 高频 SQL 是否有对应索引。
-- [ ] 是否避免 `SELECT *`。
-- [ ] 是否知道查询是否回表。
-- [ ] 是否用覆盖索引减少回表。
-- [ ] 联合索引顺序是否符合查询条件。
-- [ ] 范围条件是否截断了后续索引利用。
-- [ ] 低选择性字段是否没有单独乱建索引。
-- [ ] 深分页是否避免大量回表。
-- [ ] 主键是否短、稳定、适合做聚簇索引。
-- [ ] 是否用 `EXPLAIN` 验证，而不是凭感觉建索引。
-
-## 参考
-
-- [MySQL InnoDB Indexes](https://dev.mysql.com/doc/refman/8.4/en/innodb-indexes.html)
-- [MySQL Clustered and Secondary Indexes](https://dev.mysql.com/doc/refman/8.1/en/innodb-index-types.html)
-- [MySQL Optimizing Queries with EXPLAIN](https://dev.mysql.com/doc/refman/8.4/en/using-explain.html)
-- [MySQL How MySQL Uses Indexes](https://dev.mysql.com/doc/refman/8.4/en/mysql-indexes.html)
+看 `EXPLAIN` 不要只盯“有没有用到索引”，而要综合判断：扫了多少行、有没有回表、有没有触发额外排序或临时表。

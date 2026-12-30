@@ -5,30 +5,13 @@ sidebarTitle: ReAct 与运行控制
 
 # ReAct Agent 与运行控制
 
-这里的 `ReAct` 不是 React 前端框架。
+先排一个最容易让人看错的雷：这里的 **ReAct** 跟前端的 React 框架没有任何关系，它是论文 *Synergizing Reasoning and Acting in Language Models* 提出的一种范式缩写，代表 **Reasoning + Acting（推理与行动交替）**。
 
-它指的是：
+在早期的纯问答模式里，模型只能一口气把答案憋出来，中间没法查资料也没法试错；而 ReAct 把单次生成拆成了“思考下一步 -> 选动作调工具 -> 观察工具返回的客观结果 -> 修正计划 -> 继续或收尾”的动态闭环。如今绝大多数 tool-calling agent、coding agent 和 browser agent，本质上都是 ReAct 思路的工程化演进。
 
-```text
-Reasoning + Acting
-```
+## 从论文范式到工程架构
 
-也就是让模型在任务中交替进行：
-
-```text
-思考下一步
-  -> 选择动作
-  -> 调用工具
-  -> 观察结果
-  -> 更新计划
-  -> 继续或结束
-```
-
-现代 tool-calling agent、coding agent、browser agent 很多都可以看成 ReAct 思路的工程化版本。
-
-## ReAct 基本结构
-
-论文里的经典格式常写成：
+论文里经典的输出格式会把思考过程和动作都写在明文里：
 
 ```text
 Thought: 我需要查询订单状态
@@ -38,58 +21,38 @@ Thought: 已支付订单不应该取消
 Answer: 该订单已支付，不会被超时取消。
 ```
 
-工程里不会一定把 `Thought` 明文暴露出来。
+到了实际工程里，你并不需要（很多时候也不应该）强迫模型在文本里手写 `Thought:` / `Action:` 这种脆弱的正则格式，而是直接利用模型原生的结构化 Function Calling（推理模型还会把 `Thought` 放在隐藏的思考链里），运行时的真实流转就变成了清晰的闭环：
 
-但运行结构仍然类似：
+<NoteFlow :steps="[
+  { title: 'Context Builder', desc: '按预算组装 system 规则、历史对话、RAG 证据、记忆与当前可用工具列表' },
+  { title: 'Model 推理', desc: '判断是否已掌握足够信息：够了就直接输出 final answer，不够则生成 tool call' },
+  { title: 'Tool Router & Middleware', desc: '根据 tool name 定位执行器，并依次经过权限校验、限流、审批与参数护栏' },
+  { title: 'Tool Executor', desc: '执行本地函数、业务 API 或 MCP 工具，产出结构化 Observation' },
+  { title: 'State / Trace & Stop Controller', desc: '把 Observation 写入状态库与链路追踪，检查轮数上限与死循环，决定继续下一轮还是退出' }
+]" />
 
-```text
-Model call
-  -> tool call
-  -> tool result
-  -> model call
-  -> final answer
-```
+把这套架构里的核心模块拆开看，每个组件各司其职，缺一不可：
 
-## ReAct Agent 架构
-
-```text
-User Input
-  -> Context Builder
-  -> Model
-      -> final answer
-      -> tool call
-  -> Tool Router
-  -> Middleware / Guardrail
-  -> Tool Executor
-  -> Observation
-  -> State / Trace
-  -> Next Model Call
-```
-
-核心模块：
-
-| 模块 | 作用 |
+| 模块 | 核心职责 |
 | --- | --- |
-| Context Builder | 组装 system、history、RAG、memory、工具定义 |
-| Model | 选择回答或请求工具 |
-| Tool Registry | 保存工具名、描述、schema、风险等级 |
-| Tool Router | 根据 tool name 找到真实执行器 |
-| Middleware | 在模型调用和工具调用前后做控制 |
-| Tool Executor | 执行真实函数、API、MCP tool |
-| State Store | 保存消息、工具结果、任务状态 |
-| Trace | 记录每轮模型调用、工具参数、结果、耗时 |
-| Stop Controller | 控制最大轮数、超时、取消和失败退出 |
+| **Context Builder** | 组装 system 指令、压缩后的历史、RAG 片段、记忆与当轮可见的工具定义 |
+| **Model** | 负责意图推理与决策，只输出最终文本或结构化 `tool_call`，不碰外部副作用 |
+| **Tool Registry** | 维护工具的元数据目录：名称、描述、JSON Schema、风险等级与权限要求 |
+| **Tool Router** | 根据模型返回的 `name` 路由到对应的本地函数、HTTP 客户端或 MCP Server |
+| **Middleware** | 挂在主循环各个生命周期节点上的切面拦截层，负责硬性运行控制 |
+| **Tool Executor** | 负责实际执行、超时中断、受控重试与结果脱敏裁剪 |
+| **State Store** | 持久化对话消息、工具观察结果与阶段任务状态，支撑断点续跑 |
+| **Trace** | 全量记录每轮的上下文快照、模型选择、工具入参/出参、Token 消耗与耗时 |
+| **Stop Controller** | 强制执行最大轮数、总超时、用户取消与死循环熔断 |
 
-## 模型怎么选择工具
+## 模型如何选工具：决定路由质量的关键
 
-模型并不是“知道”你的函数。
-
-应用把工具定义发给模型：
+模型并不具备透视你代码库的能力，它能看到的只有你塞进请求里的工具定义：
 
 ```json
 {
   "name": "search_docs",
-  "description": "搜索项目技术笔记，适合查询已有文档中的概念、配置和实现步骤。",
+  "description": "用于搜索本项目文档和技术笔记。适合回答“已有笔记里怎么写”“某个配置是什么意思”；不适合查询实时新闻、外部网页或执行代码。",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -103,285 +66,76 @@ User Input
 }
 ```
 
-模型根据这些信息判断：
+模型在底层注意力计算时，是把用户意图和每个工具的 `name`、`description`、`input_schema` 放在同一个上下文窗口里做语义对齐。所以工具选得准不准，从来不是玄学，直接取决于四个可见因素：
 
-- 用户意图是否需要外部信息。
-- 哪个工具 description 最匹配。
-- 需要填哪些参数。
-- 是否已有足够信息直接回答。
+1. **描述有没有划清正负边界**：像 `search: useful for search` 这种废话几乎必然导致误调用。一份好描述必须同时写清**什么时候用**、**什么时候不用**、输入输出是什么以及风险在哪。
+2. **工具数量有没有失控**：一旦你把几十上百个功能重叠的工具一股脑全塞给模型，注意力会被严重稀释，立刻出现选错工具、反复试探相似工具、参数张冠李戴，甚至误触高风险工具的问题。解决思路不是硬写更长的 Prompt，而是按任务阶段**动态暴露工具白名单**、合并高度相似的工具、用前置 Router 先选出工具组，并用 Middleware 过滤掉当前用户无权使用的工具。
+3. **Schema 字段是否足够自解释**：每个参数都应该有精准的 `description`、类型约束和枚举值。
+4. **上下文是否干净**：如果历史消息里混杂了大量无关的旧任务或脏日志，会直接污染模型这一轮的工具选择判断。
 
-所以工具选择质量取决于：
+## Middleware：像 Web 洋葱模型一样接管主循环
 
-```text
-工具名是否清楚。
-description 是否具体。
-schema 字段是否明确。
-工具数量是否过多。
-工具之间是否重叠。
-系统提示是否说明使用边界。
-历史上下文是否污染了判断。
-```
+如果把 ReAct 主循环比作一台发动机，**Middleware（中间件）**就是装在油路和刹车上的控制阀。它本身不是给模型调的业务工具，而是插在运行生命周期里的切面拦截器——在 OpenAI Agents SDK 里对应 `hooks`、`guardrails` 和 `tool guardrails`，在 LangChain / LangGraph 里则直接体现为 `middleware` 或图里的控制节点。
 
-## 工具描述怎么写
+就像后端 Web 框架里一个请求要依次穿过“鉴权 -> 日志 -> 限流 -> 业务 Handler -> 响应包装”一样，Agent 主循环也暴露出一组标准的拦截点：
 
-差的描述：
-
-```text
-search: useful for search
-```
-
-好的描述：
-
-```text
-search_docs:
-用于搜索本项目文档和技术笔记。
-适合回答“已有笔记里怎么写”“某个配置是什么意思”“某个实现流程在哪里”。
-不适合查询实时新闻、外部网页或执行代码。
-```
-
-工具描述要写：
-
-- 什么时候用。
-- 什么时候不用。
-- 输入是什么。
-- 输出是什么。
-- 风险是什么。
-
-模型选择工具不是靠玄学，靠的是这些可见信息。
-
-## 工具太多会怎样
-
-工具太多会让模型选择困难。
-
-表现：
-
-- 选错工具。
-- 多次尝试相似工具。
-- 参数填错。
-- 能直接回答却调用工具。
-- 高风险工具被误选。
-
-解决：
-
-```text
-按任务动态暴露工具。
-把相似工具合并。
-用 router 先选择工具组。
-给工具加风险等级。
-给高风险工具加审批。
-用 middleware 过滤不可用工具。
-```
-
-不要把所有工具一次性塞给模型。
-
-## 什么是 Middleware
-
-Agent Middleware 是插在 agent 主循环中的控制层。
-
-它不是业务工具。
-
-它负责改造或拦截运行过程。
-
-常见位置：
-
-```text
-before_agent
-before_model
-wrap_model_call
-after_model
-wrap_tool_call
-after_agent
-```
-
-类比 Web 中间件：
-
-```text
-请求进入
-  -> 鉴权中间件
-  -> 日志中间件
-  -> 业务处理
-  -> 响应中间件
-  -> 返回
-```
-
-Agent 里：
-
-```text
-用户任务进入
-  -> 上下文中间件
-  -> 模型调用中间件
-  -> 工具审批中间件
-  -> 工具执行
-  -> 结果压缩中间件
-  -> 返回
-```
-
-## Middleware 能做什么
-
-| 类型 | 位置 | 作用 |
-| --- | --- | --- |
-| 动态提示词 | `before_model` | 根据任务注入 system prompt |
-| 上下文压缩 | `before_model` | 压缩历史和工具结果 |
-| 模型路由 | `wrap_model_call` | 按任务选择大模型或小模型 |
-| 重试 | `wrap_model_call` | 模型调用失败时重试 |
-| PII 脱敏 | `before_model` / `after_model` | 输入输出脱敏 |
-| 工具审批 | `wrap_tool_call` | 高风险工具人工确认 |
-| 工具限流 | `wrap_tool_call` | 限制调用次数和频率 |
-| 工具参数校验 | `wrap_tool_call` | 校验 schema、权限、范围 |
-| 观测 | 全部 hook | 记录 trace、token、耗时 |
-| 失败检测 | `after_model` / `wrap_tool_call` | 检测循环、重复失败 |
-
-OpenAI Agents SDK 里常见对应概念是 hooks、guardrails、tool guardrails。
-
-LangChain / LangGraph 里会直接称为 middleware 或 graph node。
-
-## 限制工具调用怎么做
-
-限制工具调用不能只靠 prompt。
-
-要用硬规则。
-
-### 1. 工具白名单
-
-每个任务只暴露必要工具：
-
-```text
-写文档任务：
-  read_file
-  search_docs
-  apply_patch
-
-不要暴露：
-  delete_database
-  send_email
-  deploy_prod
-```
-
-### 2. 风险分级
-
-```text
-read：可直接执行
-write：需要权限检查
-external：需要审批
-destructive：默认禁止或强审批
-```
-
-### 3. 调用次数上限
-
-按 run 统计：
-
-```json
-{
-  "maxToolCallsPerRun": 20,
-  "maxCallsPerTool": {
-    "search_docs": 5,
-    "shell": 8,
-    "send_email": 1
+<NoteTree :nodes="[
+  {
+    name: 'Agent 主循环生命周期钩子',
+    children: [
+      { name: 'before_agent', note: '任务启动前初始化会话状态、加载用户权限与工具白名单' },
+      { name: 'before_model', note: '发给模型前动态注入系统提示词、压缩过长历史、对用户输入做 PII 脱敏' },
+      { name: 'wrap_model_call', note: '包裹模型调用本身：按任务难度路由大小模型、处理 429/5xx 退避重试、统计 Token' },
+      { name: 'after_model', note: '模型返回后检查输出合规性、脱敏响应、探测是否陷入重复思考' },
+      { name: 'wrap_tool_call', note: '工具执行前后最关键的防线：Schema 校验、权限检查、次数限流、高风险人工审批、结果压缩' },
+      { name: 'after_agent', note: '整个任务收尾时落盘最终状态、上报完整 Trace 与耗时指标' }
+    ]
   }
-}
-```
+]" />
 
-### 4. 参数范围限制
+把这些横切关注点收拢到 Middleware 里，有两个巨大的工程好处：一是业务工具本身保持纯粹，不用在每个函数里重复写鉴权、日志和脱敏；二是所有安全红线都落在**确定性的宿主代码**里，而不是寄希望于模型自觉遵守 Prompt。
 
-例如 shell：
+## 用硬规则限制工具调用
 
-```text
-允许：npm test、git diff、rg
-禁止：rm -rf、格式化磁盘、上传密钥
-```
+永远不要在 Prompt 里写一句“请你最多调用 3 次工具，不要删库”就觉得万事大吉。提示词只是软引导，生产环境必须用六道硬规则把风险锁死：
 
-例如 SQL：
+1. **按任务收窄工具白名单**：写文档的任务只暴露 `read_file`、`search_docs`、`apply_patch`，压根不要把 `delete_database`、`send_email`、`deploy_prod` 放进工具列表里——模型看不见，就不可能误调。
+2. **风险分级**：按 `read`（直接放行）、`write`（严格权限检查）、`external`（需人工审批）、`destructive`（默认禁止或强审批）四级管控。
+3. **双层调用次数上限**：既限制单次运行的总调用数，也按工具名单独设限，防止某个高成本或带副作用的工具被刷爆：
+   ```json
+   {
+     "maxToolCallsPerRun": 20,
+     "maxCallsPerTool": {
+       "search_docs": 5,
+       "shell": 8,
+       "send_email": 1
+     }
+   }
+   ```
+4. **参数范围硬限制**：工具级护栏直接解析参数内容。比如 Shell 工具只放行 `npm test`、`git diff`、`rg` 等白名单命令，拦截 `rm -rf`、格式化或外传密钥；SQL 工具只放行 `SELECT`，拦截 `DROP`、`TRUNCATE` 和不带 `WHERE` 的 `UPDATE`。
+5. **高风险人工审批（HITL）**：命中 `external` 或 `destructive` 级别时暂停执行，向用户展示待执行工具名、完整参数与风险说明。审批结果有三种明确分支：`approve`（按原参数放行）、`edit`（人工修改参数后执行）、`reject`（拒绝执行，并把拒绝原因作为 `tool_result` 回填给模型，让它换方案）。
+6. **死循环检测（Loop Detector）**：持续监控状态轨迹——一旦发现同一个工具用完全相同的参数重复调用、连续多次工具报错、或者模型反复用几乎一样的关键词搜索，立刻触发熔断，停止盲目重试，转而总结卡住的原因让模型换策略，必要时直接交还给用户。
 
-```text
-允许：SELECT
-禁止：DROP、TRUNCATE、UPDATE 无 where
-```
+## 为什么工程上常把默认上限设为“五轮”？
 
-### 5. 人工审批
+在很多 Agent 框架和教程里，你经常会看到 `max_tool_rounds = 5` 这个数字。先说清楚：**“五轮”根本不是什么金科玉律，它只是一个经验性的默认保护阈值，而不是能力上限。**
 
-高风险工具进入审批：
+之所以普遍选在 5 轮左右，背后是很现实的工程权衡：绝大多数常规问答和检索任务在 1 到 3 轮内就能收敛；如果一个常规任务跑满 5 轮还没拿到答案，大概率已经遇到了工具返回缺信息、参数理解偏差或检索死循环，继续放任它跑下去，只会导致 Token 成本和延迟线性飙升、上下文噪声越滚越大。
 
-```json
-{
-  "toolName": "send_email",
-  "arguments": {
-    "to": "customer@example.com",
-    "subject": "退款处理结果"
-  },
-  "risk": "external",
-  "approvalRequired": true
-}
-```
+不同业务形态应该按实际复杂度动态调整这个阈值：
 
-审批结果：
+| 业务场景 | 建议最大轮数 | 工程原因 |
+| --- | --- | --- |
+| 普通问答 + 单次检索 | 2 ~ 3 轮 | 查一次资料基本就能组织回答，超过 3 轮多半在空转 |
+| RAG + 重排 + 核对引用 | 3 ~ 5 轮 | 允许模型在首次检索不足时改写 query 再补查一两轮 |
+| Coding Agent 小改动 | 5 ~ 10 轮 | 需要经历“读文件 -> 查引用 -> 改代码 -> 跑测试 -> 修报错”多步闭环 |
+| 长周期复杂工作流 | 不靠单 run 硬撑 | 拆分成多个阶段节点并落盘 Checkpoint，由状态机编排推进 |
 
-```text
-approve：执行原参数
-edit：修改参数后执行
-reject：不执行，给模型一个拒绝结果
-```
+当真的触碰到轮数上限时，不要冷冰冰地抛一个 500 错误给用户。更体面的做法是让运行时收口：输出目前已经查到的阶段性进展、明确归纳卡在哪里、给出换工具或拆分任务的建议，然后把决策权交回给用户。
 
-### 6. 循环检测
+## 把运行控制串成可落地的核心主循环
 
-检测：
-
-- 同一个工具同一参数重复调用。
-- 连续工具失败。
-- 模型反复搜索同一个 query。
-- 工具调用超过最大轮数。
-
-处理：
-
-```text
-停止执行。
-总结失败原因。
-让模型换策略。
-必要时交给用户。
-```
-
-## 为什么限制五轮
-
-“五轮”不是标准答案。
-
-它通常是一个工程默认值：
-
-```text
-max_tool_rounds = 5
-```
-
-原因：
-
-- 大多数简单任务 1-3 轮就能完成。
-- 复杂任务 5 轮还没有收敛，通常需要换策略或人工介入。
-- 轮数越多，token、成本、延迟和错误累积越高。
-- 工具失败循环经常在 3-5 轮内暴露。
-
-一个经验配置：
-
-| 场景 | 最大轮数 |
-| --- | --- |
-| 普通问答 + 检索 | 2-3 |
-| RAG + rerank + 引用 | 3-5 |
-| coding agent 小改动 | 5-10 |
-| 长任务工作流 | 不靠单 run 轮数，拆阶段和 checkpoint |
-
-所以五轮的含义是：
-
-```text
-它是默认保护阈值，不是能力上限。
-```
-
-超过五轮时，不应该只是继续让模型试。
-
-要做：
-
-- 输出当前状态。
-- 归纳卡住原因。
-- 换工具或换策略。
-- 请求用户确认。
-- 拆成子任务。
-
-## 运行控制伪代码
+把上面的 Context Builder、工具策略、人工审批、超时执行、死循环检测和轮数控制拼在一起，一个生产可用的 ReAct 控制器骨架大概长这样：
 
 ```python
 def run_agent(user_input, tools, max_rounds=5):
@@ -417,70 +171,4 @@ def run_agent(user_input, tools, max_rounds=5):
     return ask_user_or_handoff(state)
 ```
 
-## 常见坑
-
-### 1. 让模型自己限制自己
-
-```text
-请你最多调用 3 次工具。
-```
-
-这不够。
-
-必须在应用层计数。
-
-### 2. 工具描述太泛
-
-模型会乱选工具。
-
-工具描述必须包含使用边界。
-
-### 3. 错误结果原样回填
-
-工具报错如果只是：
-
-```text
-Error
-```
-
-模型不知道怎么修。
-
-应该返回：
-
-```json
-{
-  "ok": false,
-  "errorCode": "INVALID_ARGUMENT",
-  "message": "limit must be <= 20",
-  "retryable": true
-}
-```
-
-### 4. 没有 trace
-
-没有 trace 就不知道：
-
-- 模型为什么选这个工具。
-- 参数从哪里来。
-- 工具结果是什么。
-- 哪一轮开始跑偏。
-
-## 去空话检查
-
-- [ ] 是否区分 ReAct 思路和 React 前端框架。
-- [ ] 是否知道模型只是产生 tool call，不执行工具。
-- [ ] 是否知道工具选择依赖 name、description、schema 和上下文。
-- [ ] 是否用 middleware / guardrail 做硬限制。
-- [ ] 是否限制工具次数、工具范围和参数范围。
-- [ ] 是否为高风险工具加人工审批。
-- [ ] 是否设置最大轮数和循环检测。
-- [ ] 是否知道“五轮”是保护阈值，不是标准答案。
-
-## 参考
-
-- [ReAct: Synergizing Reasoning and Acting in Language Models](https://arxiv.org/abs/2210.03629)
-- [LangGraph create_react_agent](https://reference.langchain.com/python/langgraph.prebuilt/chat_agent_executor/create_react_agent)
-- [LangChain Middleware](https://docs.langchain.com/oss/python/langchain/middleware)
-- [OpenAI Agents SDK Lifecycle Hooks](https://openai.github.io/openai-agents-python/ref/lifecycle/)
-- [OpenAI Agents SDK Guardrails](https://openai.github.io/openai-agents-python/guardrails/)
-- [工具调用协议](/notes/agents/tool-calling-protocol)
+这段逻辑里有两个最容易踩坑、却决定线上排障效率的细节。第一是**错误回填的可读性**：如果工具报错时你只回传一个干巴巴的 `"Error"`，模型根本不知道是参数错了还是服务挂了，下一轮大概率原封不动再错一次；返回带 `errorCode`、具体 `message`（例如 `limit must be <= 20`）和 `retryable` 标记的结构化 JSON，才能真正激活模型的自纠能力。第二是**全量 Trace**：少了 `trace_model_call`，线上一旦出现答非所问或误操作，你根本无从查证模型是哪一轮开始跑偏的、参数是从哪段上下文里凑出来的。把每一次推理和每一次工具交互都留痕，ReAct 才算真正可控。

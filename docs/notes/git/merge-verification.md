@@ -3,418 +3,105 @@ title: 合并验证清单
 sidebarTitle: 合并验证
 ---
 
-# 合并验证清单
+# 合并验证清单与紧急回滚预案
 
-> 合并不是 Git 命令成功就结束。真正要确认的是：合并前功能分支可用，合并后 main 也可用。
+合并从来不是 `git merge` 返回退出码 `0` 就结束了。把验证拆成**合并前**和**合并后**两次，是因为它们拦截的是两类完全不同的故障：
 
-## 为什么要验证两次
+| 验证阶段 | 回答的核心问题 | 专门拦截哪类风险 |
+| :--- | :--- | :--- |
+| **合并前验证（功能分支）** | 这个功能分支**自己**是不是好的？ | 语法错、漏导包、分支内部类型报错、单元测试挂掉 |
+| **合并后验证（`main` 主线）** | `main` 合并后**整体**是不是好的？ | 冲突解决错误、主线新改动与功能分支接口不兼容、依赖版本打架、构建脚本变化、大小写路径问题 |
 
-你这次流程里做得最好的点是：
+哪怕 Git 在文本层面零冲突自动合并成功，编译器和运行时依然可能直接报错，所以第二次验证绝对不能省。
 
-```text
-合并前验证功能分支。
-合并后验证 main。
-```
+## 四道发布门禁清单
 
-这是两个不同问题。
+### 门禁 1：合并前（留在功能分支）
+- 跑 `git status --short --branch` 和 `git branch --show-current`，确认在目标功能分支且工作区干净，没有未提交改动。
+- 跑 `git log --oneline --decorate -n 8`，确认最近提交就是要合并的功能提交，没有临时调试提交或误提交敏感信息。
+- 完整跑完后端编译/测试与前端构建；**只要失败就不合并**，留在功能分支修完重测。
 
-| 阶段 | 回答的问题 |
-| --- | --- |
-| 合并前验证 | 功能分支自己是不是好的 |
-| 合并后验证 | main 合并后整体是不是好的 |
+### 门禁 2：合并中（切回 `main`）
+- 依次执行 `git fetch origin` → `git checkout main` → `git pull --ff-only origin main`。
+- 如果 `pull --ff-only` 失败，说明本地 `main` 与远端 `main` 已经分叉，先跑 `git log --oneline --decorate --graph -n 20` 看清历史，绝不强行 pull。
+- 执行 `git merge --no-ff 分支名 -m "中文说明"`，合完后跑 `git status --short --branch` 和 `git log --oneline --decorate -n 5`，确认仍在 `main`、无未解冲突、顶部是 merge commit。
 
-不要省掉第二次。
+### 门禁 3：合并后（在 `main` 上复检）
+- 在 `main` 上把后端编译/测试与前端构建**完整重跑一遍**。
+- 运行 `git diff --check`，检查 trailing whitespace（行尾多余空格）、空白格式问题和 patch 层面错误；若失败，修掉后再提交或 amend 未推送的合并提交。
+- 如果这一步验证失败，**绝不 push**。
 
-因为合并可能引入：
+### 门禁 4：推送前终审
+- 再看一次 `git status --short --branch` 和 `git log --oneline --decorate -n 5`，期望显示 `## main`、工作区干净、顶部为合并提交或后续修复提交。
+- 执行 `git push origin main`。
+- 若 push 被拒（通常是远端 `main` 又有同事新推了提交），先跑 `git fetch origin` 和 `git log --oneline --decorate --graph --all -n 30` 看清分叉，**`main` 上不要乱用 `--force`**。
 
-- 冲突解决错误。
-- main 上新代码和功能分支不兼容。
-- 依赖版本不一致。
-- 构建脚本变化。
-- 类型和语法问题。
-- 文件路径和大小写问题。
+## 多技术栈验证命令参考
 
-## 合并前检查
-
-### 当前分支
-
-```bash
-git status --short --branch
-git branch --show-current
-```
-
-要确认：
-
-```text
-当前在功能分支。
-工作区干净。
-没有未提交改动。
-```
-
-### 最近提交
-
-```bash
-git log --oneline --decorate -n 8
-```
-
-要确认：
-
-```text
-最近提交就是你准备合并的功能提交。
-没有奇怪的临时提交。
-没有误提交敏感信息。
-```
-
-### 功能分支验证
-
-后端：
-
-```bash
-cd backend
+::: code-group
+```bash [Python 后端]
+# 基础语法与模块导入编译
 uv run python -m py_compile main.py chapter_parser.py story_elements.py script_yaml.py llm\base.py llm\env_loader.py llm\factory.py llm\providers\common.py llm\providers\openai.py llm\providers\anthropic.py
+
+# 单元测试与静态类型检查（若项目已配置）
+uv run pytest
+uv run mypy .
 ```
 
-前端：
-
-```bash
-cd ..\frontend
+```bash [Node / 前端]
 npm run build
+npm run lint     # ESLint / Biome
+npm test         # 单元测试
 ```
 
-回根目录：
-
-```bash
-cd ..
+```bash [VitePress 文档站]
+pnpm run docs:build
 ```
 
-如果这里失败：
+```bash [Java / Go 后端]
+# Maven / Gradle
+mvn test
 
-```text
-不要合并。
-先在功能分支修复。
+# Go
+go test ./...
 ```
 
-## 合并时检查
-
-同步 main：
-
-```bash
-git fetch origin
-git checkout main
-git pull --ff-only origin main
-```
-
-如果 `pull --ff-only` 失败：
-
-```text
-说明本地 main 和远端 main 分叉。
-不要强行 pull。
-先看历史。
-```
-
-查看：
-
-```bash
-git status --short --branch
-git log --oneline --decorate --graph -n 20
-```
-
-正常合并：
-
-```bash
-git merge --no-ff feat/story-elements-ai -m "合并 AI 剧本 YAML 生成与预览功能"
-```
-
-合并后先看：
-
-```bash
-git status --short --branch
-git log --oneline --decorate -n 5
-```
-
-要确认：
-
-```text
-当前仍然是 main。
-没有未解决冲突。
-最近提交是 merge commit。
-```
-
-## 合并后验证
-
-后端再跑一次：
-
-```bash
-cd backend
-uv run python -m py_compile main.py chapter_parser.py story_elements.py script_yaml.py llm\base.py llm\env_loader.py llm\factory.py llm\providers\common.py llm\providers\openai.py llm\providers\anthropic.py
-```
-
-前端再跑一次：
-
-```bash
-cd ..\frontend
-npm run build
-```
-
-回根目录：
-
-```bash
-cd ..
-```
-
-再检查 diff：
-
-```bash
+```bash [通用收尾体检]
 git diff --check
 ```
+:::
 
-`git diff --check` 常见会发现：
+## 旧分支清理前的专属核对
 
-- trailing whitespace。
-- 空白格式问题。
-- patch 层面的错误。
-
-如果失败，修掉再提交或 amend 合并提交。
-
-## 推送前检查
-
-推送前再看：
-
-```bash
-git status --short --branch
-git log --oneline --decorate -n 5
-```
-
-期望状态：
-
-```text
-## main
-工作区干净
-最近提交是合并提交或后续修复提交
-```
-
-然后：
-
-```bash
-git push origin main
-```
-
-如果 push 失败，常见原因是：
-
-```text
-远端 main 又有新提交了。
-```
-
-处理：
-
-```bash
-git fetch origin
-git status --short --branch
-git log --oneline --decorate --graph --all -n 30
-```
-
-不要直接乱用 `--force`。
-
-`main` 上一般不要 force push。
-
-## 旧分支处理前验证
-
-如果你看到旧分支没合并：
-
-```bash
-git branch -r --no-merged main
-```
-
-不要直接处理。
-
-先：
+看到 `git branch -r --no-merged main` 列出历史旧分支时，千万别跳过核对直接 `-s ours`：
 
 ```bash
 git cherry -v main origin/chore/setup-shadcn-tailwind
 git cherry -v main origin/feat/workspace-ui
 ```
 
-如果全是：
+- **全是 `-`**：再用 `git log --oneline --decorate main..origin/分支名` 和 `git diff main...origin/分支名` 人工复核无遗漏代码后，执行 `git merge -s ours --no-ff origin/分支名 -m "记录合并..."`，确认无误后 `git push origin main`。
+- **出现 `+`**：立即停止 `-s ours`，逐条看差异再决定真实合并还是废弃。
 
-```text
--
-```
+## 验证失败后的处置与双态回滚
 
-再考虑：
+- **合并前失败**：问题出在功能分支本身。留在功能分支修复 → 提交 → 重跑验证 → 通过后再合并。
+- **合并后失败**：先**停住不要 push**。如果是小问题，直接在 `main` 上修好、提交并重跑完整验证；如果想直接撤回这次合并，按**有没有推送远端**走两条完全不同的回滚路径：
 
-```bash
-git merge -s ours --no-ff origin/chore/setup-shadcn-tailwind -m "记录合并 shadcn-vue 与工作台界面分支"
-git merge -s ours --no-ff origin/feat/workspace-ui -m "记录合并工作台界面修复分支"
-```
+1. **还没推送远端（仅影响本地 `main`）**：
+   先跑 `git status --short --branch` 和 `git log --oneline --decorate -n 5` 确认栈顶就是刚产生的 merge commit，然后执行：
+   ```bash
+   git reset --hard HEAD~1
+   ```
+   这会回退合并提交并丢弃工作区改动（如果反悔，回退前的 commit 仍记录在 `ORIG_HEAD` 和 `git reflog` 里）。
 
-然后再：
+2. **已经推送到了远端 `main`（公共历史）**：
+   不要在公共主线上 `reset --hard` 再强推，改用安全的新增反向提交：
+   ```bash
+   git revert -m 1 <merge-commit>
+   ```
+   **为什么必须带 `-m 1`？** 因为 merge commit 有两个父节点，Git 不知道你想保留哪一边。`-m 1` 表示以第一父节点（合并前的 `main` 主线）为主线，把第二父节点（功能分支）带来的全部改动反向抵消掉。
 
-```bash
-git push origin main
-```
-
-如果有：
-
-```text
-+
-```
-
-不要 `-s ours`。
-
-先看差异：
-
-```bash
-git log --oneline --decorate main..origin/分支名
-git diff main...origin/分支名
-```
-
-## 验证命令怎么选
-
-不同项目验证命令不同。
-
-### Python 后端
-
-基础语法：
-
-```bash
-uv run python -m py_compile 文件列表
-```
-
-如果有测试：
-
-```bash
-uv run pytest
-```
-
-如果有类型检查：
-
-```bash
-uv run mypy .
-```
-
-### Node 前端
-
-构建：
-
-```bash
-npm run build
-```
-
-如果有 lint：
-
-```bash
-npm run lint
-```
-
-如果有测试：
-
-```bash
-npm test
-```
-
-### 文档项目
-
-VitePress：
-
-```bash
-pnpm run docs:build
-```
-
-通用 diff 检查：
-
-```bash
-git diff --check
-```
-
-## 验证失败怎么办
-
-### 合并前失败
-
-说明功能分支本身有问题。
-
-处理：
-
-```text
-留在功能分支。
-修复问题。
-重新提交。
-重新跑验证。
-再合并。
-```
-
-### 合并后失败
-
-说明可能是：
-
-- merge 冲突解决错。
-- main 上已有改动和功能分支冲突。
-- 合并引入整体构建问题。
-
-处理：
-
-```text
-先不要 push。
-在 main 上修复合并后的问题。
-提交修复。
-重新跑完整验证。
-再 push。
-```
-
-如果刚合并完就发现严重问题，也可以在未推送前回退：
-
-```bash
-git reset --hard HEAD~1
-```
-
-但这个命令会丢弃当前分支最新提交和工作区改动。
-
-使用前必须确认：
-
-```bash
-git status --short --branch
-git log --oneline --decorate -n 5
-```
-
-如果已经 push 了，不要随便 reset main。
-
-更推荐：
-
-```bash
-git revert -m 1 <merge-commit>
-```
-
-## 最小清单
-
-正常合并前后至少做：
-
-```text
-合并前：
-  - git status --short --branch
-  - git branch --show-current
-  - git log --oneline --decorate -n 8
-  - 后端编译 / 测试
-  - 前端 build
-
-合并中：
-  - git fetch origin
-  - git checkout main
-  - git pull --ff-only origin main
-  - git merge --no-ff 分支名
-
-合并后：
-  - 后端编译 / 测试
-  - 前端 build
-  - git diff --check
-  - git status --short --branch
-  - git push origin main
-```
-
-## 记忆版
-
-```text
-没验证，不合并。
-没同步，不合并。
-合并后，不立刻推。
-先构建，再 diff。
-main 不乱 force push。
-```
+::: warning 进阶坑：`revert` 掉一次合并后，以后想再合回同一个分支怎么办？
+当你用 `git revert -m 1 M` 撤掉功能分支后，在 Git 的 DAG 里，`feature` 分支的旧提交**依然是 `main` 的祖先**。以后如果你在 `feature` 上修好 bug 再直接 `git merge feature`，Git 会认为最初那些提交已经合过了，只合你新加的那几个 commit，导致最初的功能代码全部丢失。正确做法是先**再 revert 一次那个 revert commit**（把原始改动重新放回主线），或者把整个 `feature` 分支 `rebase` 成新 commit 后再合并。
+:::

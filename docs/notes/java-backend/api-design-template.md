@@ -5,331 +5,35 @@ sidebarTitle: 接口设计
 
 # 接口设计
 
-> 接口设计先把“资源、参数、返回、错误、权限、幂等”定清楚，再写 Controller。
+很多人写新需求时习惯一上来就建 Controller、敲 `@PostMapping`，结果写到一半才发现入参缺字段、分页格式和隔壁模块不统一、排序直接拼 SQL 留了注入漏洞、重复点击还会下出两张订单。接口设计本质上不是“给路径起个好听的名字”，而是**在写第一行代码前，把前后端与调用方之间的通信契约——资源、参数、返回、错误、权限与幂等——彻底钉死**。
 
-## URL 先按资源设计
+## 资源导向的 URL 与 HTTP 方法语义
 
-推荐：
+RESTful 的核心不是教条，而是让任何人光看 URL 和 HTTP 动词就能猜出接口在干什么。优先使用**复数名词表达资源**，用 HTTP 方法表达动作：
 
-```text
-GET    /users                 查询用户列表
-POST   /users                 创建用户
-GET    /users/{userId}        查询用户详情
-PUT    /users/{userId}        整体更新用户
-PATCH  /users/{userId}        局部更新用户
-DELETE /users/{userId}        删除用户
-```
+| HTTP 方法 | 标准语义 | 路径示例 | 协议级幂等性 |
+| --- | --- | --- | --- |
+| `GET` | 查询资源或列表（严禁产生业务写入） | `GET /users`、`GET /users/{userId}` | 幂等 |
+| `POST` | 创建新资源或触发非 CRUD 动作 | `POST /users`、`POST /orders/{orderId}/cancel` | 通常非幂等 |
+| `PUT` | 客户端提交完整对象做整体替换 | `PUT /users/{userId}` | 幂等 |
+| `PATCH` | 局部更新指定字段 | `PATCH /users/{userId}` | 视实现而定 |
+| `DELETE` | 删除资源（即使底层是逻辑删除也用 `DELETE`） | `DELETE /users/{userId}` | 幂等 |
 
-不要：
+避免出现 `POST /createUser`、`GET /user/getById` 这类动词大杂烩。对于取消订单、发起支付、确认收货这类无法硬套 CRUD 的业务状态流转，挂在具体资源下方作为子资源动作（如 `POST /orders/{orderId}/confirm-receipt`）是最自然清晰的折中。
 
-```text
-POST /createUser
-POST /queryUserList
-POST /deleteUser
-GET  /user/getById
-```
+请求参数的归位同样要克制统一：**路径参数**只放资源唯一标识（`/users/10001`）；**Query 参数**放筛选、分页与排序（`?status=PAID&pageNo=1&pageSize=20`）；**JSON Body** 放创建或修改的复杂结构；**Header** 放横切元信息（如 `Authorization: Bearer <token>`、`X-Trace-Id`、`Idempotency-Key`）。
 
-动作类接口可以放到资源下面：
+## DTO / VO 隔离与统一响应契约
 
-```text
-POST /orders/{orderId}/cancel
-POST /orders/{orderId}/pay
-POST /orders/{orderId}/confirm-receipt
-```
+无论项目多小，都**绝不能让数据库 `Entity` 直接穿过 Controller 暴露给前端**（完整的分层建模思路见 [Java 后端分层与 DTO](/notes/java-backend/layering-dto)）。入参必须独立定义 `Request` DTO 并附带 [Bean Validation 参数校验](/notes/java-backend/bean-validation) 注解，进入 Service 前转为领域 `Command`；出参必须独立定义 `VO`，既隐藏 `deleted`、`version`、密码哈希等内部敏感字段，又能在未来改表结构时不破坏对外接口契约。
 
-判断方法：
+响应体统一采用 `ApiResult<T>(String code, String message, T data, String traceId)`，成功与失败都返回 `traceId` 方便排查，同时给文件下载、SSE 和第三方回调保留不包装的原生出口。错误码坚持语义化、模块前缀化（如 `COMMON_001`、`USER_001`、`ORDER_002`）且发布后绝不随意改名；内部管理系统可以统一 HTTP `200` 由业务 `code` 区分失败，对外开放 API 则应同时精准表达 HTTP 状态码（`201` 创建成功、`400` 参数错、`401` 未登录、`403` 无权限、`404` 不存在、`409` 状态/幂等冲突、`500` 服务端未知错误）。完整的异常与日志分级规范见 [统一异常与错误码](/notes/java-backend/exception-error-code)。
 
-- 能用资源 + HTTP 方法表达，就不要在 URL 里写动词。
-- 业务动作确实不是 CRUD，就用子资源动作。
-- URL 用复数名词：`/users`、`/orders`。
-- 路径参数放资源 ID，筛选条件放 query。
+## 统一分页、筛选与防注入排序白名单
 
-## HTTP 方法约定
+列表接口最容易出现各模块各写各的乱象，务必全项目统一一套分页契约：请求侧固定 `pageNo`（从 1 开始）、`pageSize`（默认 20，服务端硬限制上限如 100 或 200，防止恶意传 `pageSize=999999` 打爆内存）和 `sort`；响应侧固定返回 `PageResult<T>(List<T> records, long total, long pageNo, long pageSize, long pages)`。
 
-| 方法 | 用法 | 是否幂等 |
-| --- | --- | --- |
-| `GET` | 查询 | 是 |
-| `POST` | 创建、提交动作 | 通常否 |
-| `PUT` | 整体替换 | 是 |
-| `PATCH` | 局部修改 | 通常是，但看实现 |
-| `DELETE` | 删除 | 是 |
-
-注意：
-
-- `GET` 不要产生业务写入。
-- `POST` 创建成功可以返回新资源 ID。
-- `PUT` 更适合“客户端提交完整对象”。
-- `PATCH` 更适合只改几个字段。
-- 删除如果是逻辑删除，也还是用 `DELETE`。
-
-## 请求参数放哪里
-
-路径参数：资源 ID。
-
-```http
-GET /users/10001
-```
-
-query 参数：筛选、分页、排序。
-
-```http
-GET /orders?userId=10001&status=PAID&pageNo=1&pageSize=20
-```
-
-body：创建、修改的复杂数据。
-
-```json
-{
-  "username": "alice",
-  "mobile": "13800138000",
-  "roleIds": [1, 2]
-}
-```
-
-Header：认证、追踪、幂等。
-
-```http
-Authorization: Bearer <access-token>
-X-Trace-Id: 7f32e1c9f3a44b61
-Idempotency-Key: order-10001-pay-1
-```
-
-## 请求 DTO 独立出来
-
-不要让 Entity 进 Controller：
-
-```java
-public record CreateUserRequest(
-    @NotBlank(message = "用户名不能为空")
-    @Size(max = 30, message = "用户名不能超过30个字符")
-    String username,
-
-    @NotBlank(message = "手机号不能为空")
-    @Pattern(regexp = "^1\\d{10}$", message = "手机号格式不正确")
-    String mobile,
-
-    @NotEmpty(message = "角色不能为空")
-    List<Long> roleIds
-) {
-
-    public CreateUserCommand toCommand() {
-        return new CreateUserCommand(username, mobile, roleIds);
-    }
-}
-```
-
-为什么要独立：
-
-- Entity 字段经常比接口多。
-- Entity 可能有内部字段：`deleted`、`version`、`createTime`。
-- 请求字段有校验规则。
-- 接口演进不应该被表结构绑死。
-
-## 返回 VO 独立出来
-
-```java
-public record UserDetailVO(
-    Long id,
-    String username,
-    String mobile,
-    List<String> roles,
-    LocalDateTime createTime
-) {
-}
-```
-
-不要直接返回：
-
-```java
-return userMapper.selectById(id);
-```
-
-返回 VO 的好处：
-
-- 可以隐藏敏感字段。
-- 可以组装多表信息。
-- 可以控制时间、枚举、金额格式。
-- 可以保持接口稳定。
-
-## 统一响应结构
-
-```json
-{
-  "code": "0",
-  "message": "OK",
-  "data": {
-    "id": 10001
-  },
-  "traceId": "7f32e1c9f3a44b61"
-}
-```
-
-Java 结构：
-
-```java
-public record ApiResult<T>(
-    String code,
-    String message,
-    T data,
-    String traceId
-) {
-}
-```
-
-建议：
-
-- `code = "0"` 表示成功。
-- 业务错误用稳定错误码，不要只靠中文文案。
-- `traceId` 每次都返回，方便定位日志。
-- 文件下载、SSE、第三方回调可以不套统一结构。
-
-## 错误码要可定位
-
-错误码示例：
-
-```text
-COMMON_001  参数不合法
-COMMON_401  未登录
-COMMON_403  无权限
-USER_001    手机号已存在
-ORDER_001   订单不存在
-ORDER_002   订单状态不允许取消
-```
-
-错误响应：
-
-```json
-{
-  "code": "ORDER_002",
-  "message": "订单状态不允许取消",
-  "data": null,
-  "traceId": "7f32e1c9f3a44b61"
-}
-```
-
-接口文档里每个接口至少列：
-
-- 参数错误。
-- 未登录 / 无权限。
-- 资源不存在。
-- 状态不允许。
-- 幂等冲突。
-
-## HTTP 状态码怎么用
-
-如果团队有统一响应体，也不要完全无视 HTTP 状态：
-
-| 状态码 | 场景 |
-| --- | --- |
-| `200` | 请求成功，业务成功或业务失败都由响应体表达 |
-| `201` | 创建成功，尤其是 REST 风格明显的创建接口 |
-| `400` | 请求格式或参数不合法 |
-| `401` | 未登录或 token 无效 |
-| `403` | 已登录但无权限 |
-| `404` | 资源不存在 |
-| `409` | 状态冲突、幂等冲突、版本冲突 |
-| `500` | 服务端未知错误 |
-
-内部管理系统可以简单点：HTTP 只区分成功、认证、服务端异常；业务失败看 `code`。
-
-对外开放 API 要更严格：HTTP 状态码和错误码都要设计。
-
-## Controller 写法
-
-```java
-@RestController
-@RequestMapping("/users")
-public class UserController {
-
-    private final UserService userService;
-
-    public UserController(UserService userService) {
-        this.userService = userService;
-    }
-
-    @PostMapping
-    public ApiResult<Long> create(@Valid @RequestBody CreateUserRequest request) {
-        Long userId = userService.createUser(request.toCommand());
-        return ApiResult.ok(userId);
-    }
-
-    @GetMapping("/{userId}")
-    public ApiResult<UserDetailVO> detail(@PathVariable Long userId) {
-        return ApiResult.ok(userService.getUserDetail(userId));
-    }
-
-    @GetMapping
-    public ApiResult<PageResult<UserListVO>> page(@Valid UserPageQuery query) {
-        return ApiResult.ok(userService.pageUsers(query));
-    }
-}
-```
-
-Controller 只做：
-
-- 绑定参数。
-- 调用 Service。
-- 返回结果。
-
-Controller 不做：
-
-- 查数据库。
-- 拼业务规则。
-- 写事务。
-- 调多个外部系统。
-
-## 分页结构统一
-
-请求参数：
-
-```text
-pageNo=1
-pageSize=20
-sort=createTime,desc
-```
-
-限制：
-
-- `pageNo` 从 1 开始。
-- `pageSize` 默认 20。
-- `pageSize` 最大 100 或 200。
-- 排序字段必须白名单。
-
-返回结构：
-
-```json
-{
-  "records": [],
-  "total": 125,
-  "pageNo": 1,
-  "pageSize": 20,
-  "pages": 7
-}
-```
-
-Java：
-
-```java
-public record PageResult<T>(
-    List<T> records,
-    long total,
-    long pageNo,
-    long pageSize,
-    long pages
-) {
-
-    public static <T> PageResult<T> of(List<T> records, long total, long pageNo, long pageSize) {
-        long pages = pageSize == 0 ? 0 : (total + pageSize - 1) / pageSize;
-        return new PageResult<>(records, total, pageNo, pageSize, pages);
-    }
-}
-```
-
-## 排序和筛选
-
-不要把前端传来的字段直接拼进 SQL。
-
-推荐白名单：
+筛选参数要区分精确匹配（`status=PAID`）、时间范围（`startTime` / `endTime`）、关键字模糊搜索（明确标注匹配哪几列）以及多选集合。尤其要警惕**动态排序字段的 SQL 注入风险**——绝不允许把前端传来的 `sort` 字符串直接 `${}` 拼进 `ORDER BY`！必须通过代码白名单映射或 XML 枚举分支严格限定允许排序的列：
 
 ```java
 private static final Map<String, SFunction<OrderEntity, ?>> SORT_FIELDS = Map.of(
@@ -338,74 +42,17 @@ private static final Map<String, SFunction<OrderEntity, ?>> SORT_FIELDS = Map.of
 );
 ```
 
-或者在 XML 里做枚举判断：
+在 MyBatis XML 中同理，一律使用 `<choose><when test="query.sort == 'amount_desc'">order by o.amount desc</when><otherwise>order by o.create_time desc</otherwise></choose>`，彻底杜绝非法列名注入。
 
-```xml
-<choose>
-    <when test="query.sort == 'amount_desc'">
-        order by o.amount desc
-    </when>
-    <otherwise>
-        order by o.create_time desc
-    </otherwise>
-</choose>
-```
+## 幂等、权限边界与版本兼容演进
 
-筛选参数要区分：
+对于下单、支付、发券、创建唯一资源以及第三方回调这类高危写接口，必须在设计阶段就把幂等策略写清楚。客户端通过请求头携带 `Idempotency-Key: pay-order-10001-v1`，服务端维护包含 `key`、`status`（`PROCESSING` / `SUCCESS` / `FAILED`）、成功响应摘要和过期时间的幂等记录：
+- 首次请求：原子占位并执行业务，成功后回写结果摘要。
+- 并发重试（仍在 `PROCESSING`）：返回“处理中”或 HTTP `409`。
+- 重复请求（已 `SUCCESS`）：直接返回第一次缓存的成功结果，不重复扣款或建单。
+- 相同 Key 但请求参数哈希不同：直接拒绝并报幂等冲突。
 
-- 精确匹配：`status=PAID`。
-- 范围查询：`startTime`、`endTime`。
-- 关键字：`keyword`，需要说明匹配哪些字段。
-- 多选：`statusList=PAID,CLOSED` 或请求体数组。
-
-## 幂等设计
-
-这些接口要考虑幂等：
-
-- 支付。
-- 下单。
-- 发券。
-- 创建唯一业务资源。
-- MQ 消费回调。
-- 第三方通知。
-
-常见做法：
-
-```http
-POST /orders/10001/pay
-Idempotency-Key: pay-order-10001-v1
-```
-
-服务端保存幂等记录：
-
-```text
-key: pay-order-10001-v1
-status: PROCESSING / SUCCESS / FAILED
-result: 成功响应摘要
-expire_time: 2026-06-01 12:00:00
-```
-
-处理规则：
-
-- 第一次请求：创建幂等记录并执行业务。
-- 重复请求处理中：返回“处理中”或 409。
-- 重复请求已成功：返回第一次成功结果。
-- 重复请求参数不同：返回幂等冲突。
-
-## 权限写进接口设计
-
-文档里明确：
-
-```text
-接口：POST /orders/{orderId}/cancel
-登录：需要
-角色：admin / order_operator / 订单本人
-数据范围：只能取消自己租户下的订单
-```
-
-代码里不要只靠前端隐藏按钮。
-
-Service 也要校验数据权限：
+权限校验同样不能停留在前端隐藏按钮。接口文档必须明确**是否需要登录、所需角色/权限标识以及数据归属范围**（例如“仅能取消本人或本租户下的订单”），并在 Service 层硬校验数据权限（防越权水平攻击）：
 
 ```java
 OrderEntity order = orderRepository.getRequired(orderId);
@@ -414,79 +61,6 @@ if (!permissionService.canCancel(currentUser, order)) {
 }
 ```
 
-## 版本控制
+接口一旦上线，就要严格遵守向后兼容纪律：对外开放 API 建议从第一天起显式带路径版本号（`/api/v1/users`）。**新增非必填响应字段或可选入参**通常向后兼容；而**删除字段、改变字段类型或业务含义、修改已有错误码、改动分页结构**都属于破坏性变更，必须升版本并行过渡。
 
-内部系统可以先不做 URL 版本，但要有兼容意识：
-
-```text
-/api/users
-```
-
-对外开放接口推荐显式版本：
-
-```text
-/api/v1/users
-/api/v2/users
-```
-
-接口变更规则：
-
-- 增加非必填字段：通常兼容。
-- 删除字段：破坏兼容。
-- 改字段含义：破坏兼容。
-- 改错误码：破坏兼容。
-- 改分页规则：破坏兼容。
-
-## 最小接口说明模板
-
-````markdown
-## 创建用户
-
-- 方法：POST
-- 路径：/users
-- 登录：需要
-- 权限：admin:user:create
-- 幂等：按 mobile 唯一约束保证
-
-### 请求体
-
-| 字段 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| username | string | 是 | 1～30 个字符 |
-| mobile | string | 是 | 11 位手机号 |
-| roleIds | array | 是 | 角色 ID 列表 |
-
-### 成功响应
-
-```json
-{
-  "code": "0",
-  "message": "OK",
-  "data": 10001,
-  "traceId": "7f32e1c9f3a44b61"
-}
-```
-
-### 错误码
-
-| code | message | 场景 |
-| --- | --- | --- |
-| COMMON_001 | 请求参数不合法 | 字段格式错误 |
-| USER_001 | 手机号已存在 | mobile 已注册 |
-| COMMON_403 | 无权限 | 没有创建用户权限 |
-````
-
-如果这份说明写不出来，代码大概率也会写歪。
-
-## 检查清单
-
-- [ ] URL 是资源名，不是动词列表。
-- [ ] 请求 DTO 和返回 VO 没有复用 Entity。
-- [ ] 参数校验规则写清楚。
-- [ ] 统一响应结构确定。
-- [ ] 错误码稳定且可定位。
-- [ ] 分页、排序、筛选约定统一。
-- [ ] 排序字段有白名单。
-- [ ] 权限和数据范围已写进设计。
-- [ ] 写接口前确认是否需要幂等。
-接口设计不是“路径怎么起名”，而是把调用契约提前固定住。
+在动手写 Controller 之前，试着用极简契约把接口的**方法、路径、登录与权限、幂等依据、请求体字段表、成功响应示例、以及覆盖到的全部错误码（参数错、未登录/无权限、资源不存在、状态不合法、幂等冲突）**写清楚。只要这份一页纸的契约能严丝合缝写出来，后面的代码和联调几乎不会走偏。

@@ -5,73 +5,61 @@ sidebarTitle: MCP 实战
 
 # MCP 实战
 
-> MCP 的价值不是“又多一种插件格式”，而是把 Agent 访问外部工具、资源和提示词的方式协议化。
+如果说 Function Calling 解决了“大模型如何表达调用意图”，那么 **MCP（Model Context Protocol）** 解决的就是“宿主应用如何用同一套标准协议，去插拔各种外部工具和数据源”。
 
-## MCP 里有什么
+以前每接入一个新 Agent 客户端，你都得把查库、搜文档、读 Git 的胶水代码重写一遍；而 MCP 把这些能力抽成独立的 Server，通过标准的 JSON-RPC 2.0 协议对外暴露。不过动手写之前先摆正预期：如果你的小工具只在单个应用内部用，直接写普通本地函数更轻量；只有当你希望**跨进程隔离**，或者让**多个不同的 Agent 客户端复用同一套工具与数据服务**时，上 MCP 才真正划算。
 
-| 能力 | 含义 | 例子 |
-| --- | --- | --- |
-| Tools | 可执行动作 | 查询数据库、搜索文档、发请求 |
-| Resources | 可读取资源 | 文件、文档、schema、日志 |
-| Prompts | 可复用提示模板 | 代码审查模板、排障模板 |
-| Sampling | 服务端请求模型能力 | 某些场景由客户端代模型调用 |
+## MCP 的四大核心原语
 
-先把 Tools 写稳，再考虑 Resources 和 Prompts。
+MCP Server 可以向客户端暴露四类能力，实战中建议**先把 `Tools` 打磨稳，再按需扩展 `Resources` 和 `Prompts`**：
 
-## stdio 模式
+| 原语 | 核心定位 | 控制权归属 | 典型例子 |
+| --- | --- | --- | --- |
+| **Tools** | 可执行动作（带输入 Schema，可能有副作用） | 模型按需决策调用 | 查数据库、搜文档、发 HTTP 请求、建工单 |
+| **Resources** | 只读上下文数据（通过 URI 标识） | 宿主应用或用户选择注入 | 项目笔记 `notes://...`、表结构 `schema://...`、日志摘要 |
+| **Prompts** | 可复用的交互模板（支持传参） | 用户显式触发选用 | 代码审查模板、线上排障模板 |
+| **Sampling** | 反向能力：由 Server 请求 Client 代为调用大模型 | Client 审核后执行 | 服务端需要借助宿主模型做摘要或推理 |
 
-流程：
+这里有一条很清晰的设计边界：**只读数据放 `Resources`，带动作或计算的放 `Tools`**。千万不要在 `resources/read` 里偷偷改数据库状态，也不要把几十兆的大文件一股脑通过 Resource 吐出去。
 
-```text
-1. Client 启动 MCP Server 子进程
-2. Client 往 stdin 写 JSON-RPC 消息
-3. Server 从 stdin 读取
-4. Server 往 stdout 写 JSON-RPC 响应
-5. stderr 只写日志
-```
+## 两种传输层：stdio 与 Streamable HTTP
 
-关键约束：
+MCP 底层跑的是 JSON-RPC 2.0 消息，但怎么把消息从 Client 送到 Server，主流有两种传输（Transport）模式。
 
-- stdout 只能写 MCP 消息。
-- 日志写 stderr。
-- 消息用 UTF-8。
-- JSON-RPC 消息按换行分隔。
-- stdout 里混入普通日志会打坏协议。
+### 1. 本地进程通信：stdio 模式
 
-适合：
+适用于本地文件系统、本地 Git、开发环境只读数据库等私有工具。Client 直接把 MCP Server 拉起为一个子进程，通过标准输入输出管道通信：
 
-- 本地文件系统工具。
-- 本地 Git 工具。
-- 本地数据库只读查询。
-- 开发环境私有工具。
+<NoteFlow :steps="[
+  { title: '拉起子进程', desc: 'MCP Client 启动本地 MCP Server 进程，接管其 stdin / stdout / stderr' },
+  { title: '发送请求', desc: 'Client 将 UTF-8 编码的 JSON-RPC 消息按换行符分隔写入 Server 的 stdin' },
+  { title: '处理并返回', desc: 'Server 从 stdin 逐行解析请求，执行完后把 JSON-RPC 响应写回 stdout' },
+  { title: '独立日志通道', desc: 'Server 的一切调试日志、报错堆栈必须严格输出到 stderr' }
+]" />
 
-## Streamable HTTP 模式
+::: warning stdio 模式最容易踩的坑
+**`stdout` 只能写合法的 MCP JSON-RPC 消息，绝对不能混入一行 `console.log` 或 `print` 调试日志！** 哪怕多打了一句 `"server started"`，Client 的 JSON 解析器就会当场崩溃，整个协议流直接断开。所有日志一律定向到 `stderr`。
+:::
 
-流程：
+### 2. 远程服务通信：Streamable HTTP 模式
 
-```text
-Client -> POST /mcp 发送 JSON-RPC 请求
-Client -> GET /mcp 可建立流
-Server -> 可用 SSE 返回多条服务端消息
-```
+适用于远程部署、多用户共享、需要鉴权和监控的团队级 MCP 服务（新项目请直接采用 Streamable HTTP，取代早期拆成两个端点的旧版 HTTP+SSE 方案）。
 
-适合：
+在 Streamable HTTP 下，Client 统一向单个端点（如 `/mcp`）交互：通过 `POST /mcp` 发送 JSON-RPC 请求，Server 可以直接返回普通 JSON，也可以在需要流式进度或服务端主动推送时升级为 SSE（Server-Sent Events）流返回多条消息；Client 也可以通过 `GET /mcp` 建立服务端推送流。
 
-- 远程 MCP 服务。
-- 多用户共享工具。
-- 需要鉴权。
-- 需要部署和监控。
+远程暴露接口意味着暴露了攻击面，部署时必须卡死四条安全红线：
+1. **严格校验 `Origin` 请求头**，防止恶意网页利用浏览器发起 DNS Rebinding 攻击访问本机或内网 MCP 服务；
+2. **本地运行的 HTTP MCP Server 只绑定 `127.0.0.1`**，不要随手写成 `0.0.0.0` 暴露给局域网；
+3. **远程服务必须接入标准认证鉴权**（如 OAuth 2.1 / Bearer Token）；
+4. **工具内部依然要做细粒度业务权限校验**，不能因为通过了网关认证就裸奔。
 
-安全重点：
+## 一次完整会话的 JSON-RPC 协议交互
 
-- 校验 `Origin`，防 DNS rebinding。
-- 本地服务绑定 `127.0.0.1`，不要随便 `0.0.0.0`。
-- 远程服务必须有认证。
-- 工具内部仍要做权限校验。
+把底层的报文抓出来看一遍，MCP 其实非常直观，整个会话按“握手初始化 -> 发现能力 -> 执行调用”推进：
 
-## 初始化流程
+### 第一步：握手初始化（`initialize`）
 
-典型 JSON-RPC：
+Client 连上 Server 后，必须先发 `initialize` 协商协议版本（如 `2025-06-18`）和双方声明的能力集：
 
 ```json
 {
@@ -89,7 +77,7 @@ Server -> 可用 SSE 返回多条服务端消息
 }
 ```
 
-Server 返回：
+Server 回传自己支持的 `capabilities`（如声明支持 `tools`、`resources`、`prompts`）和 `serverInfo`：
 
 ```json
 {
@@ -110,20 +98,9 @@ Server 返回：
 }
 ```
 
-初始化后 Client 才应该调用工具列表。
+### 第二步：发现工具（`tools/list`）与执行调用（`tools/call`）
 
-## tools/list
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 2,
-  "method": "tools/list",
-  "params": {}
-}
-```
-
-响应：
+握手完成后，Client 发 `tools/list` 拉取可用工具清单。Server 返回的每个工具对象都包含 `name`、`description` 和标准 JSON Schema 格式的 `inputSchema`——这里的 `description` 会被宿主直接喂给大模型，务必写清适用边界，别偷懒只写工具名的字面翻译：
 
 ```json
 {
@@ -133,13 +110,11 @@ Server 返回：
     "tools": [
       {
         "name": "search_notes",
-        "description": "Search notes by keyword.",
+        "description": "Search internal project notes by keyword. Use for technical design and config lookup.",
         "inputSchema": {
           "type": "object",
           "properties": {
-            "query": {
-              "type": "string"
-            }
+            "query": { "type": "string" }
           },
           "required": ["query"]
         }
@@ -149,25 +124,7 @@ Server 返回：
 }
 ```
 
-`description` 要写清楚什么时候用，不要只写工具名翻译。
-
-## tools/call
-
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 3,
-  "method": "tools/call",
-  "params": {
-    "name": "search_notes",
-    "arguments": {
-      "query": "Redis 缓存一致性"
-    }
-  }
-}
-```
-
-响应：
+当模型决定调用该工具时，Client 发出 `tools/call` 并在 `params` 里带上 `name` 和 `arguments`；Server 执行完毕后返回 `content` 数组（支持 `text`、图片、嵌入资源等多种块）和布尔标志 `isError`：
 
 ```json
 {
@@ -185,19 +142,11 @@ Server 返回：
 }
 ```
 
-工具失败也要返回结构化错误，不要让进程崩掉。
+这里有个非常关键的错误处理细节：**工具执行发生业务错误（如参数越界、查无此记录、下游超时）时，应该在 `result` 里返回 `isError: true` 并附带可读的错误说明，而不是直接抛未捕获异常让 Server 进程崩掉**，这样大模型才能根据错误信息在下一轮自行修正。
 
-## Resource
+### 第三步：读取资源（`resources/read`）与模板（`prompts/list` / `prompts/get`）
 
-Resource 适合暴露可读数据：
-
-```text
-notes://java-backend/index
-schema://mysql/order_info
-log://app/latest
-```
-
-资源读取：
+读取文档、表结构或日志摘要时，通过自定义 URI 方案（如 `notes://java-backend/index`、`schema://mysql/order_info`）发起 `resources/read`：
 
 ```json
 {
@@ -210,126 +159,56 @@ log://app/latest
 }
 ```
 
-Resource 适合：
+而 `Prompts` 则是服务端托管的带参模板（如 `review_java_service`，必填参数 `filePath`），方便团队统一代码审查或排障的话术规范。需要时刻牢记：Prompt 只是文本模板，绝对不能把权限控制藏在 Prompt 里代替运行时校验。
 
-- 文档。
-- schema。
-- 配置。
-- 日志摘要。
+## 实战目录组织与安全边界
 
-不适合：
+如果要给当前项目落地一个文档型 MCP Server，保持模块职责清晰、便于单测和扩展的目录结构如下：
 
-- 会修改状态的动作。
-- 大文件一次性返回。
-- 未授权敏感数据。
+<NoteTree :nodes="[
+  {
+    name: 'mcp-server/',
+    children: [
+      {
+        name: 'src/',
+        children: [
+          { name: 'server.ts', note: '初始化 MCP Server 实例、注册传输层（stdio / Streamable HTTP）与统一鉴权中间件' },
+          {
+            name: 'tools/',
+            note: '动作型工具实现（含独立参数校验与错误包装）',
+            children: [
+              { name: 'searchNotes.ts', note: 'search_notes(query, limit)' },
+              { name: 'getNote.ts', note: 'get_note(path) —— 严格校验路径防目录穿越' }
+            ]
+          },
+          {
+            name: 'resources/',
+            note: '只读资源映射（如 notes://agents/index）',
+            children: [
+              { name: 'notesResource.ts', note: '解析 URI 并返回受控只读内容' }
+            ]
+          },
+          {
+            name: 'prompts/',
+            note: '可复用提示词模板（如 write_engineering_note）',
+            children: [
+              { name: 'writeNotePrompt.ts', note: '模板参数校验与消息装配' }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+]" />
 
-## Prompt
+最后再强调一次最容易麻痹大意的事：**MCP 只是通信协议，接入 MCP 绝不等于工具就安全了。** 尤其是本地 `stdio` 模式的 MCP Server，往往直接以当前登录用户的系统权限运行——Agent 能调通它，就意味着可能具备读写本机任意文件甚至执行命令的威力。因此在 Server 内部，参数 Schema 校验、用户权限校验、文件路径白名单、SQL 只读白名单、调用速率限制、敏感字段脱敏、全量日志审计，以及宿主侧的高危动作人工审批，一样都不能少。
 
-Prompts 用来暴露可复用模板：
+把 MCP 和应用内普通工具函数放到一起看，定位就一目了然了：
 
-```text
-prompts/list
-prompts/get
-```
-
-例子：
-
-```json
-{
-  "name": "review_java_service",
-  "description": "Review a Java service implementation for transaction and error handling issues.",
-  "arguments": [
-    {
-      "name": "filePath",
-      "required": true
-    }
-  ]
-}
-```
-
-Prompt 不应该藏业务权限。它只是模板，不能替代运行时校验。
-
-## MCP Server 设计
-
-一个项目文档 MCP Server 可以这样设计：
-
-```text
-tools:
-  search_notes(query, limit)
-  get_note(path)
-  list_topics()
-
-resources:
-  notes://agents/index
-  notes://java-backend/index
-
-prompts:
-  write_engineering_note
-  review_note_for_fluff
-```
-
-目录：
-
-```text
-mcp-server
-  src
-    server.ts
-    tools
-      searchNotes.ts
-      getNote.ts
-    resources
-      notesResource.ts
-    prompts
-      writeNotePrompt.ts
-```
-
-## 安全边界
-
-MCP 只是协议，不自动安全。
-
-你仍然要做：
-
-- 工具参数校验。
-- 用户权限校验。
-- 路径限制。
-- SQL 白名单。
-- 速率限制。
-- 日志审计。
-- 敏感字段脱敏。
-- 高危工具人工审批。
-
-本地 stdio 工具尤其要小心：
-
-```text
-Agent 能调用本地工具 = 可能读写本机文件 / 执行命令
-```
-
-不要把“接了 MCP”理解成“工具就安全了”。
-
-## MCP 和普通工具函数的区别
-
-| 对比 | 普通工具函数 | MCP |
+| 对比维度 | 应用内普通工具函数 | MCP Server |
 | --- | --- | --- |
-| 调用边界 | 应用内函数 | 跨进程/远程协议 |
-| 工具发现 | 写死 | `tools/list` |
-| 资源暴露 | 自己约定 | `resources/*` |
-| 传输 | 内存调用 | stdio / HTTP |
-| 复用 | 绑定当前应用 | 多客户端可复用 |
-
-如果只是一个应用内部的小工具，普通函数就够。
-
-如果你想让多个 Agent 客户端复用同一套工具，MCP 更合适。
-
-## 去空话检查
-
-- [ ] 知道 stdio 和 Streamable HTTP 的区别。
-- [ ] stdout 只输出协议消息，日志写 stderr。
-- [ ] 新项目优先 Streamable HTTP，不再优先旧 HTTP+SSE。
-- [ ] tools/list 的 description 能指导模型选择。
-- [ ] tools/call 有参数校验和错误结构。
-- [ ] 资源只读，动作放工具。
-- [ ] MCP Server 仍然做鉴权、限流和审计。
-
-## 参考
-
-- [MCP Transports](https://modelcontextprotocol.io/docs/concepts/transports)
+| 调用边界 | 进程内函数调用 | 跨进程或跨网络标准协议 |
+| 能力发现 | 代码硬编码注册 | 运行时通过 `tools/list` 动态发现 |
+| 上下文资源 | 各自约定接口 | 统一 `resources/*` 与 `prompts/*` 原语 |
+| 传输机制 | 内存直调，零序列化开销 | `stdio` 管道 / Streamable HTTP |
+| 复用范围 | 强绑定当前应用 | 一次开发，所有兼容 MCP 的客户端通用 |

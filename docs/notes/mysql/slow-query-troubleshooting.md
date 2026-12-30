@@ -5,143 +5,60 @@ sidebarTitle: 慢 SQL 排查
 
 # MySQL 慢 SQL 排查
 
-> 慢 SQL 排查不是看到慢就加索引，而是先定位 SQL，再确认数据量、执行计划、锁等待、返回字段、分页方式和业务访问路径。
+线上接口突然飙到 3 秒，最忌讳拍脑袋“先加个索引试试”。很多时候接口慢根本不是缺索引，而是参数数据倾斜、深分页回表、大字段拖垮网络、长事务锁等待，甚至只是 HikariCP 连接池耗尽。排查慢 SQL 要讲究证据链：**拿原 SQL 与真实参数 -> 摸清数据量 -> 看执行计划与锁状态 -> 针对根因下刀 -> 真实数据复测**。
 
-## 第一步：拿到慢 SQL
+## 第一步：拿到完整的慢 SQL 现场
 
-来源可能有：
+定位慢 SQL 的六个常见入口：应用慢接口日志、MyBatis SQL 日志、MySQL 慢查询日志、APM 链路追踪（如 SkyWalking / ARMS）、`show full processlist` 实时快照、以及云数据库监控平台。
 
-- 应用日志。
-- MyBatis SQL 日志。
-- 慢查询日志。
-- APM。
-- `show full processlist`。
-- 数据库监控平台。
+应用日志里至少要同时打印六个要素：**SQL 模板、真实绑定参数、执行耗时、接口名、`traceId`、以及 `userId` / `orderId` 等核心业务 ID**。如果日志里只有一句 `selectOrderList cost 3000ms` 却没有 SQL 和参数，复现会非常痛苦。
 
-应用日志里至少要能看到：
-
-```text
-SQL 模板。
-参数。
-耗时。
-接口名。
-traceId。
-userId / orderId 等业务 ID。
-```
-
-如果只有：
-
-```text
-selectOrderList cost 3000ms
-```
-
-但没有 SQL 和参数，排查会很痛苦。
-
-## 开启慢查询日志
-
-查看是否开启：
+### 开启与查看慢查询日志
 
 ```sql
+-- 查看当前慢查询日志状态与阈值
 show variables like 'slow_query_log';
 show variables like 'long_query_time';
 show variables like 'slow_query_log_file';
-```
 
-临时开启：
-
-```sql
+-- 临时开启（超过 1 秒记录，注意新连接生效）
 set global slow_query_log = on;
 set global long_query_time = 1;
 ```
 
-`long_query_time = 1` 表示超过 1 秒的查询记入慢日志。
+生产环境不要长期把 `long_query_time` 设得过低（比如 `0.05` 秒），否则高频日志写入反而会拖慢磁盘 I/O；合理阈值（如 0.5~1 秒）能帮你抓出真正的头号慢 SQL，而不是靠猜。
 
-生产环境不要随便长期开很低阈值。
-
-要看数据库压力和日志量。
-
-慢日志的价值：
-
-```text
-找到真实慢 SQL，而不是靠猜。
-```
-
-## 看当前正在跑的 SQL
+### 实时抓正在跑的慢语句与锁等待
 
 ```sql
 show full processlist;
 ```
 
-关注：
+重点扫视返回结果里的八列：
 
-| 字段 | 看什么 |
+| 字段 | 排查关注点 |
 | --- | --- |
-| `Id` | 连接 ID |
-| `User` | 哪个用户 |
-| `Host` | 哪个应用机器 |
-| `db` | 哪个库 |
-| `Command` | 当前命令 |
-| `Time` | 当前状态持续多久 |
-| `State` | 是否 Sending data、Locked 等 |
-| `Info` | 当前 SQL |
+| `Id` | 线程/连接 ID（紧急止血时可用于 `KILL QUERY <id>`） |
+| `User` / `Host` | 是哪个业务账号、哪台应用机器打过来的流量 |
+| `db` | 当前操作的数据库 |
+| `Command` | `Query` 表示正在执行，大量 `Sleep` 往往意味着连接池配置偏大或长事务未提交 |
+| `Time` | 当前状态已经持续了多少秒 |
+| `State` | 关键信号：`Sending data`（常在大量扫表/回表）、`Creating sort index`（排序）、`Locked` / `Waiting for table metadata lock`（锁等待） |
+| `Info` | 正在执行的完整 SQL 原文 |
 
-如果看到很多连接长时间：
+如果大片连接的 `State` 停在 `Locked` 或 `Waiting for ...`，说明**不是 SQL 本身执行慢，而是被别的事务或 DDL 锁住了**，此时加索引毫无用处。
 
-```text
-Locked
-Waiting for ...
-```
+## 第二步：带真实参数摸清数据量，再跑 `EXPLAIN`
 
-可能不是 SQL 本身慢，而是锁等待。
+同一条 SQL 在不同参数下表现可能天差地别：比如 `where user_id = ? order by create_time desc limit 20`，普通用户 A 只有 5 笔订单，大客户或测试账号 B 有 50 万笔订单，执行成本完全不在一个量级。所以**绝不能拿本地造的几十行测试数据代替线上真实参数排查**。
 
-## 拿真实参数
-
-同一条 SQL，不同参数可能差很多。
-
-比如：
-
-```sql
-select *
-from orders
-where user_id = ?
-order by create_time desc
-limit 20;
-```
-
-用户 A 有 5 条订单。
-
-用户 B 有 50 万条订单。
-
-执行差异可能很大。
-
-所以排查时要拿真实参数：
-
-```text
-user_id = 10001
-status = PAID
-start_time = 2026-06-01
-end_time = 2026-06-07
-```
-
-不要只用本地随便造的数据测试。
-
-## 看表数据量
-
-先看总量：
+拿到真实参数（如 `user_id = 10001`、`status = 'PAID'`、时间区间）后，先摸清表总行数和过滤后行数：
 
 ```sql
 select count(*) from orders;
-```
 
-再看过滤后数据量：
+select count(*) from orders where user_id = 10001;
 
-```sql
-select count(*)
-from orders
-where user_id = 10001;
-```
-
-```sql
 select count(*)
 from orders
 where status = 'PAID'
@@ -149,11 +66,7 @@ where status = 'PAID'
   and create_time < '2026-06-08 00:00:00';
 ```
 
-如果过滤后仍然几十万行，SQL 慢很正常。
-
-这时不一定是索引问题，可能是业务查询范围太大。
-
-## 跑 EXPLAIN
+如果条件过滤完本身还剩几十万行，那慢往往是因为业务查询范围太大，而不是索引没建好。接着用真实参数跑 `EXPLAIN`（测试/从库环境在 MySQL 8 下可用 `EXPLAIN ANALYZE` 看真实耗时和实际扫描行数，生产环境慎对大查询执行 `EXPLAIN ANALYZE`）：
 
 ```sql
 explain
@@ -164,195 +77,17 @@ order by create_time desc
 limit 20;
 ```
 
-重点看：
+逐列核对 `type`、`possible_keys`、`key`、`rows`、`filtered`、`Extra`：是否命中预期索引、预估扫描行数是否过大、有没有 `Using filesort` / `Using temporary` 或 `ALL` 全表扫描。
 
-```text
-type
-possible_keys
-key
-rows
-filtered
-Extra
-```
+## 六类最常见的慢查询根因与真实案例
 
-判断：
+### 1. 缺索引或联合索引列顺序不匹配
 
-- `key` 是否是预期索引。
-- `rows` 是否太大。
-- `Extra` 是否有 `Using filesort`。
-- 是否出现 `Using temporary`。
-- 是否全表扫描。
+查 `where user_id = 10001 order by create_time desc limit 20`，如果表里只有 `idx_status_time(status, create_time)` 或干脆没索引，就会退化成全表扫描或大范围排序。配齐 `idx_orders_user_time(user_id, create_time)` 即可让等值过滤和倒序输出一气呵成；如果单用户订单实在太多，再叠加游标分页、轻量字段、限制默认时间范围和历史订单归档。
 
-如果 MySQL 8 环境允许，可以用：
+### 2. 后台多条件组合筛选（企图靠一个万能索引解决一切）
 
-```sql
-explain analyze
-select ...
-```
-
-它会实际执行并返回更接近真实的执行统计。
-
-生产慎用，尤其是大查询。
-
-## 慢查询常见原因
-
-### 没有索引
-
-SQL：
-
-```sql
-select *
-from orders
-where user_id = 10001;
-```
-
-如果没有：
-
-```sql
-key idx_orders_user_time(user_id, create_time)
-```
-
-可能全表扫描。
-
-### 索引顺序不匹配
-
-索引：
-
-```sql
-key idx_status_time(status, create_time)
-```
-
-SQL：
-
-```sql
-where user_id = ?
-order by create_time desc
-```
-
-这个索引帮不上核心过滤。
-
-### 返回太多字段
-
-错误：
-
-```sql
-select *
-from product
-where category_id = ?
-limit 20;
-```
-
-如果 `product` 有大字段，列表页会被拖慢。
-
-更好：
-
-```sql
-select id, product_name, price, main_image, sales_count
-from product
-where category_id = ?
-limit 20;
-```
-
-详情页再查大字段。
-
-### 深分页
-
-```sql
-limit 100000, 20
-```
-
-MySQL 要跳过大量行。
-
-改游标分页：
-
-```sql
-where id > #{lastId}
-order by id
-limit 20
-```
-
-或限制最大页数。
-
-### 排序没有合适索引
-
-SQL：
-
-```sql
-where user_id = ?
-order by create_time desc
-```
-
-索引：
-
-```sql
-key idx_user_time(user_id, create_time)
-```
-
-比只有：
-
-```sql
-key idx_user(user_id)
-```
-
-更适合。
-
-### 锁等待
-
-SQL 本身可能不慢，但在等锁。
-
-表现：
-
-```text
-show processlist 里 Time 很长。
-State 显示等待锁。
-```
-
-这时要查事务和锁，不是盲目加索引。
-
-## 案例：用户订单列表慢
-
-SQL：
-
-```sql
-select id, order_no, status, payable_amount, create_time
-from orders
-where user_id = 10001
-order by create_time desc
-limit 20;
-```
-
-排查：
-
-```sql
-show index from orders;
-```
-
-```sql
-explain
-select id, order_no, status, payable_amount, create_time
-from orders
-where user_id = 10001
-order by create_time desc
-limit 20;
-```
-
-期望索引：
-
-```sql
-create index idx_orders_user_time
-    on orders(user_id, create_time);
-```
-
-如果用户订单特别多，仍然慢，可以考虑：
-
-- 游标分页。
-- 只查轻量字段。
-- 限制时间范围。
-- 对历史订单归档。
-
-## 案例：后台订单列表慢
-
-SQL：
+后台订单列表经常支持按订单号、用户 ID、收货人手机号、状态、时间区间任意组合筛选：
 
 ```sql
 select id, order_no, user_id, status, payable_amount, create_time
@@ -364,122 +99,21 @@ order by create_time desc
 limit 50;
 ```
 
-索引：
+如果一周内 `PAID` 订单就有几百万行，不要指望一条万能索引覆盖全部筛选组合，更不要在 MyBatis XML 里用几十个 `<if>` 拼出一条不可控的巨型 SQL。正确做法是在业务入口**按查询路径分流**：按 `order_no` 精确查走 `uk_order_no`，按 `user_id` 查走 `idx_user_time`，按 `status + create_time` 查走 `idx_status_time`，大数据量导出走异步任务。
 
-```sql
-create index idx_orders_status_time
-    on orders(status, create_time);
-```
+### 3. `SELECT *` 把大字段拖进列表页
 
-如果一周内已支付订单太多，后台还要查很多条件：
+假设商品表包含 `detail_html`（富文本详情）和 `attributes_json` 等大字段，列表页如果直接写 `select * from product where category_id = #{categoryId} limit 20`，不仅必定回表，还会触发 InnoDB 读取外部溢出页（Off-Page），大幅拖慢磁盘 I/O、网络传输和 MyBatis 对象反序列化。列表页只查轻量字段 `select id, name, price, main_image`，点进详情页再按主键 `id` 查完整大字段。
 
-- 收货人手机号。
-- 订单号。
-- 用户 ID。
-- 支付状态。
+### 4. 深分页 `LIMIT 100000, 20`
 
-可能需要把查询拆成不同路径。
+跳过前 10 万行意味着大量无效扫描与回表。前台和滚动加载统一改成游标分页（`where id > #{lastId} order by id limit 20` 或按 `lastCreateTime` 倒序），后台跳页限制最大页数或改用延迟关联（先走覆盖索引拿 ID 再回表）。
 
-比如：
+### 5. 函数包裹索引列导致失效
 
-```text
-按 order_no 精确查：
-    走 uk_order_no。
+`where date(create_time) = '2026-06-01'` 会让 `idx_orders_create_time(create_time)` 彻底失效，改成等价的左闭右开区间 `where create_time >= '2026-06-01 00:00:00' and create_time < '2026-06-02 00:00:00'`，把计算留在常量侧即可立刻恢复索引范围扫描。
 
-按 user_id 查：
-    走 idx_user_time。
-
-按 status + time 查：
-    走 idx_status_time。
-```
-
-不要指望一个万能索引服务所有后台筛选。
-
-## 案例：`select *` 拖慢列表
-
-商品表：
-
-```sql
-product (
-    id,
-    name,
-    price,
-    main_image,
-    detail_html,
-    attributes_json,
-    create_time
-)
-```
-
-列表页错误：
-
-```sql
-select *
-from product
-where category_id = #{categoryId}
-limit 20;
-```
-
-问题：
-
-```text
-detail_html、attributes_json 这些详情字段也被查出来。
-网络传输和对象映射都变慢。
-```
-
-更好：
-
-```sql
-select id, name, price, main_image
-from product
-where category_id = #{categoryId}
-limit 20;
-```
-
-详情页：
-
-```sql
-select id, name, price, main_image, detail_html, attributes_json
-from product
-where id = #{id};
-```
-
-## 案例：函数导致索引用不上
-
-错误：
-
-```sql
-select id, order_no
-from orders
-where date(create_time) = '2026-06-01';
-```
-
-改成：
-
-```sql
-select id, order_no
-from orders
-where create_time >= '2026-06-01 00:00:00'
-  and create_time < '2026-06-02 00:00:00';
-```
-
-索引：
-
-```sql
-create index idx_orders_create_time
-    on orders(create_time);
-```
-
-原则：
-
-```text
-不要对索引字段做函数。
-把计算放在常量上。
-```
-
-## 案例：统计接口慢
-
-SQL：
+### 6. 实时聚合统计扫大表
 
 ```sql
 select status, count(*)
@@ -489,101 +123,27 @@ where create_time >= '2026-06-01 00:00:00'
 group by status;
 ```
 
-如果订单量很大，每次实时统计都会慢。
+订单量上千万时，每次打开后台看板都实时扫一个月全量数据必定卡死。这类统计需求应该跳出单条 SQL 优化思路：缩小默认时间范围、建按天预聚合统计表、定时任务离线计算，或放到只读从库/分析库异步生成报表。
 
-优化方向：
+## 分清慢 SQL、锁等待与连接池耗尽
 
-- 缩小时间范围。
-- 增加合适索引。
-- 做按天统计表。
-- 定时预聚合。
-- 后台异步生成报表。
+线上接口超时不一定是 SQL 慢，三类现象必须一眼区分：
 
-不要所有报表都实时扫订单主表。
+- **纯慢 SQL**：执行计划差，扫描行数多、回表多或排序落盘，`EXPLAIN` 就能照出原形。
+- **锁等待**：SQL 本身几毫秒就能跑完，但被另一个长事务或未提交写事务挡住。通过 `show full processlist` 和 `show engine innodb status` 找持锁方，治理靠缩短事务、补齐更新索引、固定加锁顺序、大批量拆小事务。
+- **连接池耗尽**：Spring Boot 日志里直接报 **`Connection is not available, request timed out`**（HikariCP 等待借连接超时）。重点看活跃连接数是否打满、是不是有慢 SQL 或长事务占着连接不还。**千万不要一看到这个报错就盲目把 `maximum-pool-size` 从 20 调成 200**——如果根因是慢 SQL，调大连接池只会让 200 个慢查询同时打爆数据库 CPU，雪崩更快。
 
-## 锁等待和慢 SQL 的区别
+## 十级优化优先级与 MyBatis 配合
 
-慢 SQL 是：
+遇到慢查询时，按成本从低到高、收益从大到小的顺序逐级排查，索引重要但绝不是唯一手段：
 
-```text
-自己执行计划差，扫描多，排序多。
-```
+<NoteFlow :steps="[
+  { title: '1~4. 减法与 SQL 改写', desc: '砍掉无用查询 -> 缩小业务查询范围 -> 去掉 SELECT * 只返回必要列 -> 深分页改游标或延迟关联。' },
+  { title: '5~6. 索引与数据治理', desc: '设计匹配访问路径的联合/覆盖索引 -> 拆大字段表或对冷历史数据做分区/归档。' },
+  { title: '7~10. 架构级分流', desc: '热点结果加 Redis 缓存 -> 报表/导出异步化 -> 建预聚合统计表 -> 复杂检索和分析下沉到 ES / OLAP 引擎。' }
+]" />
 
-锁等待是：
-
-```text
-SQL 本身可能很快，但被其他事务挡住。
-```
-
-排查锁等待：
-
-```sql
-show full processlist;
-show engine innodb status;
-```
-
-关注：
-
-- 长事务。
-- `Locked`。
-- 等待时间。
-- 哪条 SQL 持锁。
-- 哪条 SQL 等锁。
-
-如果是锁等待，解决方案可能是：
-
-- 缩短事务。
-- 优化更新条件索引。
-- 固定更新顺序。
-- 拆小批量。
-- 找出长事务来源。
-
-不是单纯加索引。
-
-## 连接池耗尽
-
-接口慢也可能是拿不到数据库连接。
-
-Spring Boot HikariCP 常见现象：
-
-```text
-Connection is not available, request timed out
-```
-
-排查：
-
-- 活跃连接数是否打满。
-- 是否有慢 SQL 占着连接。
-- 是否有长事务。
-- 连接池大小是否合理。
-- 数据库最大连接数是否允许。
-
-不要一上来把连接池改大。
-
-如果根因是慢 SQL，连接池调大只会让更多请求同时打到数据库。
-
-## 优化手段优先级
-
-通常按这个顺序：
-
-```text
-1. 减少不必要查询。
-2. 缩小查询范围。
-3. 只返回必要字段。
-4. 改分页方式。
-5. 设计合适索引。
-6. 拆大表或归档历史数据。
-7. 缓存热点结果。
-8. 异步化报表和导出。
-9. 预聚合。
-10. 引入搜索或分析系统。
-```
-
-索引很重要，但不是唯一手段。
-
-## MyBatis 里怎么辅助排查
-
-Mapper 方法要有语义：
+在 MyBatis 代码层也要提前为可排查性铺路：每个 Mapper 方法写清注释说明依赖的索引与分页方式，并用 **`@Param`** 显式命名参数，避免几十个 `<if>` 塞进一个万能方法：
 
 ```java
 public interface OrderMapper {
@@ -599,95 +159,15 @@ public interface OrderMapper {
 }
 ```
 
-XML 里不要写过度复杂的动态 SQL。
+这里 **`@Param`** 的作用是在编译后保留参数名映射给 MyBatis XML，确保多参数传参清晰可读；`LocalDateTime lastCreateTime` 作为游标参数直接落在索引列 `create_time < #{lastCreateTime}` 上，从接口契约层就杜绝了 `offset` 深分页隐患。
 
-复杂后台筛选可以拆成多个查询路径：
+## 规范的慢 SQL 排查记录示范
 
-- 精确订单号查询。
-- 用户维度查询。
-- 状态时间范围查询。
-- 导出任务查询。
+每次线上治理完慢 SQL，留一份带证据和前后对比的记录，比一句“加了索引优化好了”有价值得多：
 
-不要一个 Mapper 方法通过几十个 `<if>` 拼出万能 SQL。
-
-## 慢 SQL 排查记录模板
-
-排查时记录：
-
-```text
-接口：
-    GET /api/orders
-
-慢 SQL：
-    select ...
-
-参数：
-    user_id = 10001
-
-耗时：
-    3.2s
-
-表数据量：
-    orders 1200 万行
-
-过滤后数据量：
-    user_id = 10001 有 48 万行
-
-EXPLAIN：
-    key = idx_orders_user_time
-    rows = 480000
-    Extra = Using where
-
-根因：
-    用户订单量过大，offset 分页过深。
-
-处理：
-    改游标分页。
-    列表只返回轻量字段。
-    限制最大查询时间范围。
-
-验证：
-    真实参数下耗时从 3.2s 降到 80ms。
-```
-
-这种记录比“加了索引，优化了 SQL”有用得多。
-
-## 检查清单
-
-- [ ] 是否拿到了真实 SQL 和参数。
-- [ ] 是否知道表总行数。
-- [ ] 是否知道过滤后行数。
-- [ ] 是否跑过 `EXPLAIN`。
-- [ ] `key` 是否符合预期。
-- [ ] `rows` 是否过大。
-- [ ] 是否有 `Using filesort` 或 `Using temporary`。
-- [ ] 是否存在深分页。
-- [ ] 是否 `select *`。
-- [ ] 是否查了大字段。
-- [ ] 是否函数包裹索引字段。
-- [ ] 是否有锁等待。
-- [ ] 是否连接池耗尽。
-- [ ] 是否可以缩小业务查询范围。
-- [ ] 优化后是否用真实数据复测。
-
-## 去空话检查
-
-这篇没有写“慢 SQL 要优化索引”这种大话。
-
-它要求每次排查必须有：
-
-- 慢 SQL 原文。
-- 真实参数。
-- 表数据量。
-- `EXPLAIN`。
-- 锁等待判断。
-- 连接池判断。
-- 优化前后耗时对比。
-
-没有这些证据，就不能说“已经优化了”。
-
-## 参考
-
-- [MySQL Slow Query Log](https://dev.mysql.com/doc/refman/8.4/en/slow-query-log.html)
-- [MySQL SHOW PROCESSLIST](https://dev.mysql.com/doc/refman/8.4/en/show-processlist.html)
-- [MySQL Optimizing Queries with EXPLAIN](https://dev.mysql.com/doc/refman/8.4/en/using-explain.html)
+- **接口与耗时**：`GET /api/orders`，优化前 `3.2s`。
+- **真实参数与量级**：`user_id = 10001`；`orders` 总计 `1200 万` 行，该用户下有 `48 万` 行。
+- **`EXPLAIN` 证据**：`key = idx_orders_user_time`，`rows = 480000`，`Extra = Using where`。
+- **根因**：单用户订单量极大且使用 `offset` 深分页，导致大量回表与行跳过。
+- **处理方案**：改游标分页；列表裁剪为轻量字段；默认限制最大查询时间跨度。
+- **复测验证**：相同真实参数下耗时从 `3.2s` 降至 `80ms`。

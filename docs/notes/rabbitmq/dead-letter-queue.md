@@ -5,181 +5,84 @@ sidebarTitle: 死信队列
 
 # RabbitMQ 死信队列
 
-> 死信队列不是“失败垃圾桶”，而是消费失败、消息过期、队列溢出后的兜底通道。它的重点不是配置出来，而是后面怎么查、怎么重试、怎么补偿。
+在 RabbitMQ 里，“死信（Dead Letter）”不是一种特殊的协议消息类型，而是**在原队列中因为特定条件无法继续走正常消费流程、被 Broker 自动重新发布（republish）到死信交换机（DLX）的普通消息**。
 
-## 什么消息会变成死信
+Broker 内部在转发死信时，并不是直接把消息塞进死信队列，而是**以“内部发布者”的身份把消息重新发往原队列声明的 `x-dead-letter-exchange`**，同时在 Header 中追加 `x-death` 记录轨迹。触发这一机制只有三条路径：
 
-RabbitMQ 中消息变成死信，常见有三种原因：
+| 触发条件 | `x-death` 的 `reason` | 典型业务场景 |
+| :--- | :--- | :--- |
+| 消费者调用 `basic.reject` / `basic.nack` 且 `requeue = false` | `rejected` | 发券异常、下游接口报错、JSON 反序列化失败 |
+| 消息 TTL 过期（队列级或消息级） | `expired` | 订单 30 分钟超时延迟队列、多级退避重试队列 |
+| 队列超过 `x-max-length` 容量上限，队头旧消息被挤出 | `maxlen` | 限制内存积压上限（如只保留最近 N 条通知） |
 
-| 原因 | 说明 |
-| --- | --- |
-| 消费者拒绝 | `basic.reject` / `basic.nack` 且 `requeue=false` |
-| 消息过期 | 消息 TTL 到期 |
-| 队列超长 | 队列达到长度限制，旧消息被挤出 |
+::: tip 区分边界：路由失败不进普通 DLQ
+如果生产者发出的消息在 Exchange 阶段就没匹配到任何 Queue，消息压根没进过队列，不会触发队列的 DLX——那属于生产者路由失败，要靠 `mandatory + ReturnsCallback` 或 Alternate Exchange 兜底。
+:::
 
-对应业务场景：
+## 两种业务语义与声明要点
 
-| 场景 | 例子 |
-| --- | --- |
-| 消费失败 | 发券失败、调用下游失败、JSON 转换失败 |
-| 延迟队列 | 订单 30 分钟未支付，延迟消息过期 |
-| 限制队列长度 | 只保留最近 N 条通知 |
+不要一看到 DLX 就把它等同于“报错队列”。DLX 本质只是一个转发开关：
+- **消费失败场景**：`business.exchange -> business.queue -> basicNack(requeue=false) -> business.dlx.exchange -> business.failed.dlq`，目的是把毒丸消息隔离出来保留现场。
+- **延迟队列场景**：`order.exchange -> order.delay.queue（无消费者）-> TTL 过期 -> order.exchange -> order.timeout.queue`，目的是把过期消息精准送往业务队列。
 
-注意：生产者“路由不到队列”不是普通 DLQ 处理范围，它要靠 `mandatory + returns` 或 Alternate Exchange。
-
-## 死信流程
-
-普通消费失败：
-
-```text
-business.exchange
-  -> business.queue
-  -> consumer
-  -> basicNack(requeue=false)
-  -> business.dlx.exchange
-  -> business.failed.dlq
-```
-
-延迟队列：
-
-```text
-order.exchange
-  -> order.delay.queue
-  -> TTL 过期
-  -> order.exchange
-  -> order.timeout.queue
-```
-
-这两种都用了 DLX，但语义不同：
-
-| 类型 | DLX 用途 |
-| --- | --- |
-| 消费失败 | 把失败消息转移到失败队列 |
-| 延迟队列 | 把过期消息转发到业务队列 |
-
-所以不要一看到 DLX 就只理解成“失败队列”，它本质是“死信转发交换机”。
-
-## 配置参数
-
-原队列上配置：
+用 Spring AMQP 声明时，核心用到 `ExchangeBuilder`、`QueueBuilder` 和 `BindingBuilder`。有两个初学者最常踩的拓扑误区：
+1. **`x-dead-letter-exchange` 和 `x-dead-letter-routing-key` 必须配在“原业务队列”上，而不是配在 DLQ 上**。如果不设 `x-dead-letter-routing-key`，Broker 转发时会沿用消息最初的 Routing Key。
+2. **DLX 本身只是个普通 Exchange**，必须显式声明一个 `Binding` 把 DLX 和 DLQ 连起来，否则死信转发出去后因为找不到队列依然会被静默丢弃。
 
 ```java
-Map<String, Object> args = new HashMap<>();
-args.put("x-dead-letter-exchange", "flashmart.order.dlx.exchange");
-args.put("x-dead-letter-routing-key", "order.created.failed");
-```
-
-含义：
-
-| 参数 | 说明 |
-| --- | --- |
-| `x-dead-letter-exchange` | 消息变成死信后转发到哪个 exchange |
-| `x-dead-letter-routing-key` | 转发死信时使用哪个 routing key |
-
-注意：
-
-- 这两个参数配置在“原队列”上，不是配置在 DLQ 上。
-- DLX 也只是 exchange，还要有 binding 才能进 DLQ。
-- 如果不设置 `x-dead-letter-routing-key`，通常会使用原消息的 routing key。
-
-## Spring 声明示例
-
-常量：
-
-```java
-public final class RabbitMqNames {
-
-    public static final String ORDER_EVENT_EXCHANGE = "flashmart.order.event.exchange";
-    public static final String ORDER_DLX_EXCHANGE = "flashmart.order.dlx.exchange";
-
-    public static final String ORDER_CREATED_QUEUE = "flashmart.order.created.queue";
-    public static final String ORDER_CREATED_DLQ = "flashmart.order.created.dlq";
-
-    public static final String ORDER_CREATED_ROUTING_KEY = "order.created";
-    public static final String ORDER_CREATED_FAILED_ROUTING_KEY = "order.created.failed";
-
-    private RabbitMqNames() {
-    }
-}
-```
-
-交换机：
-
-```java
+// 常量类 RabbitMqNames 收口所有名称，业务队列与死信队列均开启 durable(true)
 @Bean
 public DirectExchange orderEventExchange() {
-    return ExchangeBuilder
-        .directExchange(RabbitMqNames.ORDER_EVENT_EXCHANGE)
-        .durable(true)
-        .build();
+    return ExchangeBuilder.directExchange(RabbitMqNames.ORDER_EVENT_EXCHANGE).durable(true).build();
 }
 
 @Bean
 public DirectExchange orderDlxExchange() {
-    return ExchangeBuilder
-        .directExchange(RabbitMqNames.ORDER_DLX_EXCHANGE)
-        .durable(true)
-        .build();
+    return ExchangeBuilder.directExchange(RabbitMqNames.ORDER_DLX_EXCHANGE).durable(true).build();
 }
-```
 
-业务队列：
-
-```java
 @Bean
 public Queue orderCreatedQueue() {
-    return QueueBuilder
-        .durable(RabbitMqNames.ORDER_CREATED_QUEUE)
+    return QueueBuilder.durable(RabbitMqNames.ORDER_CREATED_QUEUE)
         .deadLetterExchange(RabbitMqNames.ORDER_DLX_EXCHANGE)
         .deadLetterRoutingKey(RabbitMqNames.ORDER_CREATED_FAILED_ROUTING_KEY)
         .build();
 }
-```
 
-死信队列：
-
-```java
 @Bean
 public Queue orderCreatedDlq() {
-    return QueueBuilder
-        .durable(RabbitMqNames.ORDER_CREATED_DLQ)
-        .build();
+    return QueueBuilder.durable(RabbitMqNames.ORDER_CREATED_DLQ).build();
 }
-```
 
-绑定：
-
-```java
 @Bean
-public Binding orderCreatedBinding(Queue orderCreatedQueue,
-                                   DirectExchange orderEventExchange) {
-    return BindingBuilder
-        .bind(orderCreatedQueue)
-        .to(orderEventExchange)
+public Binding orderCreatedBinding(Queue orderCreatedQueue, DirectExchange orderEventExchange) {
+    return BindingBuilder.bind(orderCreatedQueue).to(orderEventExchange)
         .with(RabbitMqNames.ORDER_CREATED_ROUTING_KEY);
 }
 
 @Bean
-public Binding orderCreatedDlqBinding(Queue orderCreatedDlq,
-                                      DirectExchange orderDlxExchange) {
-    return BindingBuilder
-        .bind(orderCreatedDlq)
-        .to(orderDlxExchange)
+public Binding orderCreatedDlqBinding(Queue orderCreatedDlq, DirectExchange orderDlxExchange) {
+    return BindingBuilder.bind(orderCreatedDlq).to(orderDlxExchange)
         .with(RabbitMqNames.ORDER_CREATED_FAILED_ROUTING_KEY);
 }
 ```
 
-## 消费失败怎么进死信
+## 异常分流：什么时候重试，什么时候直接进 DLQ？
 
-手动 ack 模式下：
+手动 ACK 模式下，消费者通过 `Channel#basicNack(deliveryTag, multiple, requeue)` 控制流向：
+- `deliveryTag`：当前 `Channel` 内的消息投递序号（取自 `message.getMessageProperties().getDeliveryTag()`）。
+- `multiple = false`：只拒绝当前这一条。
+- `requeue = false`：不回原队列，直接触发原队列的 DLX 转发。千万别写成 `true`，否则必现异常的消息会无限重回队头打爆消费者。
+
+在工程治理上，异常必须分类处理，不要一刀切：
+- **可恢复的临时故障 → 延迟重试队列（有限次，超限再进最终 DLQ）**：下游接口 503、网络抖动、数据库连接池短暂不可用、Redis 临时超时。
+- **不可恢复的硬错误 → 直接 `basicNack(false)` 进最终 DLQ + 告警**：JSON 格式非法、必填字段缺失、业务状态机不允许、代码必现 Bug、确认订单不存在。
+- **重复消息（`DuplicateMessageException`）→ 直接 `basicAck`**：绝不重试，也不进 DLQ。
 
 ```java
 @RabbitListener(queues = RabbitMqNames.ORDER_CREATED_QUEUE)
-public void handle(OrderCreatedEvent event,
-                   Message message,
-                   Channel channel) throws IOException {
+public void handle(OrderCreatedEvent event, Message message, Channel channel) throws IOException {
     long deliveryTag = message.getMessageProperties().getDeliveryTag();
-
     try {
         orderCreatedService.handle(event);
         channel.basicAck(deliveryTag, false);
@@ -192,191 +95,15 @@ public void handle(OrderCreatedEvent event,
 }
 ```
 
-`basicNack` 三个参数：
+## 把 DLQ 做成可运维闭环：别变成垃圾桶
 
-| 参数 | 含义 |
-| --- | --- |
-| `deliveryTag` | 当前消息投递标识 |
-| `multiple` | 是否批量 nack |
-| `requeue` | 是否重新入队 |
+如果只建了 DLQ 却没人看、没告警、没重放入口，那只是把事故藏了起来。完整的死信治理需要三件套：
 
-重点是：
-
-```java
-channel.basicNack(deliveryTag, false, false);
-```
-
-最后一个 `false` 才会让消息不回原队列，从而进入 DLX。
-
-如果写成：
-
-```java
-channel.basicNack(deliveryTag, false, true);
-```
-
-消息会重新回原队列，业务一直失败时会无限循环。
-
-## DLQ 消费者要不要写
-
-要看业务。
-
-### 只做人工排查
-
-可以不写 DLQ 消费者。
-
-管理台或脚本查看 DLQ，人工判断是否重放。
-
-适合：
-
-- 低频失败。
-- 失败需要人工分析。
-- 不希望自动重试扩大问题。
-
-### 自动补偿
-
-可以写 DLQ 消费者，但要谨慎：
-
-```java
-@RabbitListener(queues = RabbitMqNames.ORDER_CREATED_DLQ)
-public void handleDeadLetter(Message message,
-                             Channel channel) throws IOException {
-    long deliveryTag = message.getMessageProperties().getDeliveryTag();
-    String messageId = message.getMessageProperties().getMessageId();
-
-    try {
-        log.warn("dead letter received, messageId={}, headers={}",
-            messageId,
-            message.getMessageProperties().getHeaders()
-        );
-
-        // 记录失败消息、通知告警、按规则重放
-        channel.basicAck(deliveryTag, false);
-    } catch (Exception exception) {
-        log.error("handle dead letter failed, messageId={}", messageId, exception);
-        channel.basicNack(deliveryTag, false, false);
-    }
-}
-```
-
-注意：
-
-- DLQ 消费者不要无脑重发回原队列。
-- 重放前要判断失败原因是否已修复。
-- 自动补偿要限制次数。
-- 最终失败要能人工介入。
-
-## `x-death` 怎么看
-
-死信消息会带 `x-death` header。
-
-读取：
-
-```java
-Object xDeath = message.getMessageProperties()
-    .getHeaders()
-    .get("x-death");
-```
-
-它能看到：
-
-- 死信来自哪个 queue。
-- 死信原因。
-- 死信次数。
-- 死信时间。
-
-常见 reason：
-
-| reason | 说明 |
-| --- | --- |
-| `rejected` | 消费者拒绝，且不重新入队 |
-| `expired` | TTL 过期 |
-| `maxlen` | 队列长度超过限制 |
-
-排查时：
-
-- `rejected`：看消费者异常。
-- `expired`：看 TTL / 延迟队列。
-- `maxlen`：看队列容量限制。
-
-## 死信和重试的关系
-
-死信队列可以是最终失败队列，也可以是重试流程的一环。
-
-### 最终失败队列
-
-```text
-business.queue
-  -> 消费失败
-  -> failed.dlq
-```
-
-特点：
-
-- 失败后先停下来。
-- 方便排查。
-- 不会无限冲击业务队列。
-
-### 延迟重试队列
-
-```text
-business.queue
-  -> 消费失败
-  -> retry.5m.queue
-  -> TTL 过期
-  -> business.queue
-```
-
-特点：
-
-- 失败后延迟一段时间再重试。
-- 适合下游临时不可用。
-- 要控制最大重试次数。
-
-最终建议：
-
-```text
-短暂失败 -> 延迟重试
-多次失败 -> 最终 DLQ
-不可恢复失败 -> 直接最终 DLQ
-```
-
-## 什么时候不要直接进 DLQ
-
-有些失败适合重试：
-
-- 下游接口 503。
-- 网络抖动。
-- 数据库短暂连接失败。
-- Redis 临时不可用。
-
-有些失败不适合重试：
-
-- JSON 格式错误。
-- 必填字段缺失。
-- 业务状态不允许。
-- 订单不存在且确认不是延迟可见问题。
-- 代码 bug 导致必现异常。
-
-简单判断：
-
-```text
-可恢复 -> 延迟重试
-不可恢复 -> DLQ + 告警
-重复消息 -> ack
-```
-
-## 业务上怎么处理 DLQ
-
-至少要做到：
-
-- 记录 messageId。
-- 记录原 exchange、routing key、queue。
-- 记录失败原因。
-- 记录 `x-death`。
-- 能按 messageId 查业务日志。
-- 能人工重放或标记忽略。
-
-可以设计一个失败消息表：
+1. **解析 `x-death` 头定位根因**：Broker 每次转发死信都会在 Header 里写入 `x-death` 列表（每项包含 `queue`、`reason`、`count`、`time`、`exchange`、`routing-keys`）。通过 `message.getMessageProperties().getHeaders().get("x-death")` 就能一眼分辨是消费拒绝（`rejected`）、过期（`expired`）还是溢流（`maxlen`），以及已经死信过几次。
+2. **审慎决定是否挂载 DLQ 消费者**：
+   - 低频失败需要人工研判的，可以不挂消费者，直接配合管理台监控告警人工排查重放。
+   - 需要自动落库告警的，可挂一个只做**记录 + 告警**的轻量 `@RabbitListener(queues = RabbitMqNames.ORDER_CREATED_DLQ)`，**绝不要在 DLQ 消费者里无脑把消息直接重发回原队列**（那等于变相制造死循环）。
+3. **落库失败消息表支撑人工重放与忽略**：
 
 ```sql
 create table mq_dead_message (
@@ -388,7 +115,7 @@ create table mq_dead_message (
     payload text not null,
     headers text null,
     reason varchar(64) null,
-    status tinyint not null,
+    status tinyint not null, -- 0 未处理 / 1 已重放 / 2 已忽略 / 3 处理失败
     retry_count int not null default 0,
     create_time datetime not null,
     update_time datetime not null,
@@ -396,87 +123,8 @@ create table mq_dead_message (
 );
 ```
 
-状态可以是：
+## 高频踩坑与排查清单
 
-```text
-0 未处理
-1 已重放
-2 已忽略
-3 处理失败
-```
-
-这样 DLQ 不只是 RabbitMQ 里的一个队列，而是有业务闭环。
-
-## 常见坑
-
-### 配了 DLQ 但消息没进去
-
-检查：
-
-- 原队列是否配置 `x-dead-letter-exchange`。
-- DLX 是否存在。
-- DLX 是否绑定 DLQ。
-- `x-dead-letter-routing-key` 是否和 binding key 匹配。
-- 消费失败时是不是 `requeue=false`。
-
-### 一直重新消费，不进死信
-
-通常是：
-
-```java
-basicNack(deliveryTag, false, true)
-```
-
-最后一个参数是 `true`，消息会重新入队。
-
-### DLQ 堆积没人管
-
-DLQ 没有处理流程，只是把问题藏起来。
-
-至少要有：
-
-- 告警。
-- 排查入口。
-- 重放策略。
-- 最终忽略策略。
-
-### 所有业务共用一个 DLQ
-
-不推荐。
-
-不同业务失败原因不同，重放规则不同。最好按业务队列配对应 DLQ。
-
-```text
-order.created.queue -> order.created.dlq
-coupon.issue.queue  -> coupon.issue.dlq
-```
-
-### 死信无限循环
-
-如果 DLQ 又配置了 DLX 指回原队列，可能形成循环。
-
-要明确：
-
-- 哪个队列是重试队列。
-- 哪个队列是最终失败队列。
-- 最大重试次数是多少。
-
-## 排查清单
-
-- [ ] 原队列配置了 `x-dead-letter-exchange`。
-- [ ] 原队列配置了正确的 `x-dead-letter-routing-key`。
-- [ ] DLX 存在。
-- [ ] DLQ 存在。
-- [ ] DLX 和 DLQ 有正确 binding。
-- [ ] 消费失败时使用 `requeue=false`。
-- [ ] DLQ 有告警。
-- [ ] DLQ 消息能看到 `messageId`。
-- [ ] 能读取 `x-death` 判断死信原因。
-- [ ] 有人工重放或补偿策略。
-- [ ] 重试队列和最终 DLQ 分清楚。
-
-## 参考
-
-- [RabbitMQ Dead Letter Exchanges](https://www.rabbitmq.com/docs/dlx)
-- [RabbitMQ Negative Acknowledgements](https://www.rabbitmq.com/docs/nack)
-- [RabbitMQ Message TTL](https://www.rabbitmq.com/docs/ttl)
+- **配了 DLQ 但失败消息没进去**：依次核对原队列有没有 `x-dead-letter-exchange`、DLX 是否存在、DLX 与 DLQ 的 Binding Key 是否和 `x-dead-letter-routing-key` 匹配、消费失败是否传了 `requeue=false`。
+- **所有业务共用一个 DLQ**：不要这么干！不同业务的失败原因、告警责任人和重放条件截然不同，应按业务队列一对一配对（`order.created.queue -> order.created.dlq`、`coupon.issue.queue -> coupon.issue.dlq`）。
+- **死信环路死循环**：如果最终 DLQ 又配了 DLX 指回原队列，就会形成永久环路。必须把“有限次延迟重试队列”和“终态人工 DLQ”彻底隔离。

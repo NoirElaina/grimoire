@@ -5,498 +5,185 @@ sidebarTitle: 消息模型
 
 # RabbitMQ 消息模型与核心概念
 
-> 这一篇只讲消息在 RabbitMQ 里怎么走，不讲 Spring 代码。Spring 落地放到下一篇。
+RabbitMQ 实现了 **AMQP 0-9-1** 协议。和很多人直觉里“生产者直接把消息塞进队列”不同，RabbitMQ 在生产者和队列之间刻意插入了一层 **Exchange（交换机）** 和 **Binding（绑定规则）**——正是这层解耦，让同一条业务事件可以同时路由给多个下游系统而互不干扰。
+
+这一篇只聚焦消息在 Broker 内部怎么流转和建模，Spring Boot 落地代码放在下一篇 [安装配置与 Spring Boot 集成](/notes/rabbitmq/install-spring)。
+
+## AMQP 核心拓扑与组件职责
+
+在客户端与 Broker 之间，实际建立的是一条长 TCP 连接（`Connection`），上面复用多条轻量级的虚拟信道（`Channel`）来并发收发 AMQP 帧。进入 Broker 后，每个 `vhost` 内部维护着一套独立的交换机、队列与绑定拓扑：
+
+<NoteTree :nodes="[
+  {
+    name: 'Virtual Host（vhost）',
+    tag: '逻辑隔离空间',
+    note: '类似 MySQL 的 database，不同环境或业务线用独立 vhost 隔离权限与拓扑',
+    children: [
+      {
+        name: 'Exchange（交换机）',
+        tag: '路由中枢',
+        note: '不存储消息，只负责接收 Producer 发来的消息并按类型和 Binding 规则分发',
+        children: [
+          {
+            name: 'Binding（绑定关系）',
+            tag: '路由规则',
+            note: '把 Exchange 和 Queue 关联起来，附带 Binding Key（如 order.created 或 order.#）',
+            children: [
+              { name: 'Queue（队列）', tag: '消息存储', note: '真正暂存消息的容器，等待 Consumer 消费并确认（ACK）后才删除' }
+            ]
+          }
+        ]
+      },
+      {
+        name: 'DLX / DLQ（死信交换机 / 死信队列）',
+        tag: '异常与延迟兜底',
+        note: '本质仍是普通的 Exchange 和 Queue，专门接收原队列拒绝、过期或溢出的消息'
+      }
+    ]
+  }
+]" />
+
+| 组件 | 核心作用 |
+| :--- | :--- |
+| `Producer` | 发送消息的应用端 |
+| `Exchange` | 接收消息并按路由规则转发，自身不持久化消息体 |
+| `Binding` | 连接 Exchange 和 Queue 的静态规则（包含 Binding Key） |
+| `Routing Key` | 生产者发送每条消息时携带的路由标签 |
+| `Queue` | 存放消息的 FIFO 缓冲队列，直到消费者确认才移除 |
+| `Consumer` | 订阅队列并处理消息的应用端 |
+| `Ack` | 消费者告知 Broker“处理完成，可以删除” |
+| `Nack / Reject` | 消费者拒绝消息，可选择是否重新入队（`requeue`） |
+| `DLX / DLQ` | Dead Letter Exchange / Queue，死信交换机与死信队列 |
 
-## 组件关系
+一个最小业务模型长这样：订单创建事件进入 `order.event.exchange`，携带路由键 `order.created`，经过 Binding 匹配进入 `coupon.issue.queue`（发券队列）。
 
-| 名称 | 作用 |
-| --- | --- |
-| Producer | 发送消息的应用 |
-| Exchange | 接收消息并按规则路由 |
-| Binding | 把 exchange 和 queue 连接起来的规则 |
-| Routing Key | 生产者发送消息时携带的路由键 |
-| Queue | 存放消息，等待消费者处理 |
-| Consumer | 从队列取消息并处理 |
-| Ack | 消费者确认消息处理完成 |
-| Nack / Reject | 消费者拒绝消息 |
-| DLX | Dead Letter Exchange，死信交换机 |
-| DLQ | Dead Letter Queue，死信队列 |
+## 消息到底怎么走：发给 Exchange，不是发给 Queue
+
+生产者调用发送接口时，核心传三样东西：`exchange`、`routingKey` 和 `message body`（如 `{"orderId":10001,"userId":20001}`）。Broker 内部按固定四步流转：
+
+<NoteFlow :steps="[
+  { title: '1. 定位 Exchange', desc: '根据 exchange 名称找到对应交换机（如果不存在，Broker 会直接关闭当前 Channel 并返回 404 NOT_FOUND）。' },
+  { title: '2. 匹配 Binding 规则', desc: '结合 Exchange 类型（Direct / Topic / Fanout）和消息携带的 routingKey，筛选所有匹配的 Queue。' },
+  { title: '3. 路由入队或退回', desc: '匹配成功则投递到对应 Queue（多队列匹配时会各投一份引用）；若没有任何队列匹配，未开启 mandatory 时消息会静默丢弃，开启后通过 Return 退回生产者（或转入 Alternate Exchange）。' },
+  { title: '4. 投递给 Consumer 等待确认', desc: 'Queue 按消费者预取窗口（prefetch）推送消息，等待 Ack 或 Nack。' }
+]" />
+
+::: tip 为什么有些教程看起来像“直接发给队列”？
+RabbitMQ 内置了一个名字为空字符串 `""` 的**默认 Direct Exchange**。Broker 会自动把每个新创建的队列用“队列名作为 Binding Key”隐式绑定到这个默认交换机上。所以当你传 `exchange = ""`、`routingKey = "hello.queue"` 时，消息会直接落进 `hello.queue`。不过在真实工程里，建议始终显式声明业务 Exchange、Queue 和 Binding，方便治理、扩展多订阅和线上排障。
+:::
+
+## 四种 Exchange 路由类型
+
+### Direct Exchange（精确匹配）
+
+要求消息的 `routingKey` 与 `bindingKey` **完全相等**。
+- 例如：`order.created -> coupon.issue.queue`、`order.paid -> delivery.create.queue`、`order.closed -> audit.log.queue`。
+- 适合事件类型明确、路由关系清晰的常规业务。
 
-一个最小模型：
+### Topic Exchange（通配符分段匹配）
 
-```text
-exchange: order.event.exchange
-routing key: order.created
-queue: coupon.issue.queue
-binding: order.event.exchange + order.created -> coupon.issue.queue
-```
-
-意思是：订单创建事件进入订单事件交换机，然后按 `order.created` 路由到发券队列。
-
-## 消息到底发到哪里
-
-很多初学者会说：
-
-```text
-发消息到队列
-```
-
-更准确是：
-
-```text
-发消息到 exchange，再由 exchange 路由到 queue
-```
-
-生产者发送时通常带三样东西：
-
-```text
-exchange
-routing key
-message body
-```
-
-例如：
-
-```text
-exchange = order.event.exchange
-routingKey = order.created
-body = {"orderId":10001,"userId":20001}
-```
-
-RabbitMQ 会做：
-
-```text
-1. 找到 order.event.exchange
-2. 根据 exchange 类型和 routing key 找绑定关系
-3. 把消息投递到匹配的 queue
-4. 等 consumer 消费
-```
-
-如果没有任何队列匹配，这条消息可能直接丢失；生产者需要用 `mandatory` / return 或 Alternate Exchange 兜住。
-
-## Exchange 类型
-
-### Direct Exchange
-
-精确匹配 routing key。
-
-```text
-binding key = order.created
-routing key = order.created -> 匹配
-routing key = order.paid    -> 不匹配
-```
-
-适合：
-
-- 事件类型明确。
-- 一个 routing key 对应一个或多个队列。
-- 后端业务最常见的简单路由。
-
-例子：
-
-```text
-order.created -> coupon.issue.queue
-order.paid    -> delivery.create.queue
-order.closed  -> audit.log.queue
-```
-
-### Topic Exchange
-
-按单词通配，routing key 用 `.` 分段。
-
-通配符：
-
-| 符号 | 含义 |
-| --- | --- |
-| `*` | 匹配一个单词 |
-| `#` | 匹配零个或多个单词 |
-
-例子：
-
-```text
-binding key = order.*       -> order.created、order.paid
-binding key = order.#       -> order.created、order.pay.timeout
-binding key = *.created     -> order.created、user.created
-```
-
-适合：
-
-- 事件种类多。
-- 想让某些消费者订阅一组事件。
-- 日志、通知、审计这类宽泛订阅。
-
-注意：topic 很灵活，也容易乱。routing key 规范一定要提前定。
-
-### Fanout Exchange
-
-广播，不看 routing key。
-
-```text
-message -> exchange -> 所有绑定队列
-```
-
-适合：
-
-- 配置刷新。
-- 广播通知。
-- 多个系统都要收到同一条事件。
-
-注意：fanout 是“每个绑定队列一份”，不是“每个消费者一份”。如果一个队列下面挂多个消费者，仍然是竞争消费。
-
-### Headers Exchange
-
-按消息 header 匹配。
-
-实际业务里用得少，因为：
-
-- 配置比 routing key 麻烦。
-- 排查不如 direct/topic 直观。
-- 多数业务用 topic 已经够了。
-
-普通后端项目优先掌握 direct、topic、fanout。
-
-## Queue 是存消息的地方
-
-队列负责保存消息，直到消息被消费者确认。
-
-常见队列参数：
-
-| 参数 | 作用 |
-| --- | --- |
-| durable | 队列是否持久化 |
-| exclusive | 是否只允许当前连接使用 |
-| auto-delete | 没有消费者后是否自动删除 |
-| x-message-ttl | 消息在队列里的存活时间 |
-| x-dead-letter-exchange | 死信转发到哪个 exchange |
-| x-dead-letter-routing-key | 死信转发使用哪个 routing key |
-| x-max-length | 队列最大消息数 |
-
-业务队列通常：
-
-```text
-durable = true
-exclusive = false
-auto-delete = false
-```
-
-临时队列才会考虑 exclusive 或 auto-delete。
-
-## Binding 是路由规则
-
-Binding 连接 exchange 和 queue。
-
-Direct 示例：
-
-```text
-exchange: order.event.exchange
-queue: coupon.issue.queue
-binding key: order.created
-```
-
-Topic 示例：
-
-```text
-exchange: order.topic.exchange
-queue: audit.log.queue
-binding key: order.#
-```
-
-同一个 exchange 可以绑定多个 queue。
-
-同一个 queue 也可以绑定多个 routing key。
-
-这意味着一条消息可以被复制到多个队列：
-
-```text
-order.created
-  -> coupon.issue.queue
-  -> audit.log.queue
-  -> push.notify.queue
-```
-
-这是 RabbitMQ 做事件分发时最有价值的地方。
-
-## 默认交换机
-
-RabbitMQ 有一个默认 direct exchange，名字是空字符串：
-
-```text
-exchange = ""
-routing key = queue name
-```
-
-如果 routing key 正好等于队列名，消息会进入这个队列。
-
-这就是为什么有些示例看起来像“直接发给队列”：
-
-```text
-exchange = ""
-routingKey = "hello.queue"
-```
-
-但工程里更建议显式声明 exchange、queue、binding，方便治理和排查。
-
-## 消息状态
-
-一条消息大概经历这些状态：
-
-```text
-published
-  -> routed
-  -> ready
-  -> delivered
-  -> unacked
-  -> acked / nacked / dead-lettered
-```
-
-管理台里最常看的几个数：
-
-| 指标 | 含义 |
-| --- | --- |
-| Ready | 队列里等待消费的消息 |
-| Unacked | 已投递给消费者，但还没 ack |
-| Total | Ready + Unacked |
-| Consumers | 当前消费者数量 |
-
-排查时：
-
-- `Ready` 很高：消费者处理不过来，或者消费者不在线。
-- `Unacked` 很高：消费者拿到消息但没确认，可能卡住、超时、线程池满。
-- `Consumers = 0`：没有消费者连上。
-
-## 消费确认
-
-消费者拿到消息后，Broker 不会立刻删除消息。
-
-如果使用手动确认：
-
-| 动作 | 结果 |
-| --- | --- |
-| `ack` | 消费成功，Broker 删除消息 |
-| `nack(requeue=true)` | 消费失败，消息重新回队列 |
-| `nack(requeue=false)` | 消费失败，不重新入队，可能进死信 |
-| `reject(requeue=false)` | 拒绝单条消息，可能进死信 |
-
-工程上最常见策略：
-
-```text
-业务成功 -> ack
-重复消息 -> ack
-可恢复失败 -> 进入重试流程
-不可恢复失败 -> nack(false) 进死信
-```
-
-不要无脑 `requeue=true`。如果业务代码一直报错，消息会一直循环消费，队列和日志都会被打爆。
-
-## Prefetch
-
-`prefetch` 控制一个消费者最多同时拿多少条未确认消息。
-
-例子：
-
-```text
-prefetch = 10
-```
-
-意思是：一个消费者最多拿 10 条没 ack 的消息。ack 一条后，Broker 再补一条。
-
-怎么定：
-
-- 单条消息处理慢：prefetch 小一点。
-- 单条消息处理快：可以适当大一点。
-- 消费端内存敏感：不要太大。
-- 需要公平分发：不要太大。
-- 顺序要求强：不要随便提高并发和 prefetch。
-
-`prefetch` 不是越大越好，它会影响堆积恢复速度和消费者压力。
-
-## 一个业务建模例子
-
-场景：订单创建后要做三件事。
-
-```text
-1. 给用户发优惠券
-2. 写审计日志
-3. 推送通知
-```
-
-推荐模型：
-
-```text
-exchange: order.event.exchange
-type: topic
-
-routing key: order.created
-
-queues:
-- coupon.issue.queue       binding: order.created
-- audit.log.queue          binding: order.#
-- push.notify.queue        binding: order.created
-```
-
-这样每个业务都有自己的队列：
-
-- 发券慢，不影响审计。
-- 推送失败，不影响发券。
-- 每个队列可以独立配置重试、死信、并发和监控。
-
-不要把三个业务都塞进一个队列，让一个消费者里写三段逻辑。
-
-## 一个队列多个消费者
-
-一个队列挂多个消费者时，是竞争消费：
-
-```text
-queue: coupon.issue.queue
-consumer A
-consumer B
-consumer C
-```
-
-一条消息只会被其中一个消费者处理。
-
-这适合横向扩容，提高消费能力。
-
-如果你想让多个业务都收到同一条消息，不是给一个队列加多个消费者，而是建多个队列，并绑定到同一个 exchange。
-
-## 多个队列订阅同一事件
-
-广播给多个业务：
-
-```text
-order.created
-  -> coupon.issue.queue
-  -> audit.log.queue
-  -> push.notify.queue
-```
-
-每个队列都会拿到一份消息。
-
-这才是事件驱动里常见的“多个系统订阅同一个事件”。
-
-## 死信是什么
-
-死信不是一种特殊消息，而是“原队列处理不了，被转发到死信交换机的消息”。
-
-常见进入死信的原因：
-
-- 消费者 `nack` / `reject` 且 `requeue=false`。
-- 消息过期。
-- 队列超过最大长度。
-
-配置思路：
-
-```text
-business.queue
-  x-dead-letter-exchange = business.dlx.exchange
-  x-dead-letter-routing-key = business.failed
-
-business.dlq
-  binding business.dlx.exchange + business.failed
-```
-
-死信队列的作用：
-
-- 保留失败现场。
-- 给人工排查入口。
-- 给补偿重试入口。
-- 防止失败消息无限打主队列。
-
-死信队列不是垃圾桶，必须有人看、有人处理、能重放。
-
-## 消息丢不丢，分别看哪里
-
-消息链路上有几段风险：
-
-| 阶段 | 风险 | 常见保护 |
-| --- | --- | --- |
-| 业务写库后发消息 | 数据已提交但消息没发出去 | outbox / 事务后发送 / 补偿任务 |
-| Producer 到 Exchange | Broker 没收到 | publisher confirm |
-| Exchange 到 Queue | 路由不到队列 | mandatory + return / Alternate Exchange |
-| Queue 存储 | Broker 崩溃 | durable queue + persistent message |
-| Consumer 处理 | 处理失败或宕机 | manual ack + retry / DLQ |
-| 业务执行 | 重复投递 | 幂等 |
-
-RabbitMQ 只能解决其中一部分。业务侧必须补幂等、补偿和监控。
-
-## 命名建议
-
-统一命名可以大幅降低排查成本。
-
-```text
-exchange:
-  flashmart.order.event.exchange
-  flashmart.order.dlx.exchange
-
-queue:
-  flashmart.order.created.queue
-  flashmart.order.created.dlq
-
-routing key:
-  order.created
-  order.created.failed
-```
-
-建议：
-
-- exchange 名里带系统、模块、用途。
-- queue 名里带系统、模块、事件。
-- 死信队列统一用 `.dlq`。
-- routing key 用业务事件名。
-- 不要出现 `test.queue`、`mq.queue1` 这种上线后看不懂的名字。
-
-## 常见误区
-
-### 以为消息发给队列
-
-大多数工程场景是发给 exchange。默认交换机只是一个特殊情况。
-
-### 以为多个消费者就是广播
-
-一个队列多个消费者是竞争消费。多个队列绑定同一事件才是广播给多个业务。
-
-### 所有业务共用一个队列
-
-这样会导致：
-
-- 消费速度互相影响。
-- 重试策略没法分开。
-- 死信队列没法按业务看。
-- 堆积时不知道是哪类消息。
-
-不同业务尽量拆不同队列。
-
-### 失败消息重新入队
-
-`requeue=true` 要非常谨慎。业务 bug 没修时，它只会让消息无限循环。
-
-### 只关心能发能收
-
-工程里还要关心：
-
-- 路由失败怎么办。
-- 消费失败怎么办。
-- 重复消息怎么办。
-- 堆积怎么办。
-- 死信谁处理。
-
-## 建模检查清单
-
-- [ ] 生产者发到哪个 exchange？
-- [ ] exchange 类型是什么？
-- [ ] routing key 规则是什么？
-- [ ] 队列按业务拆了吗？
-- [ ] 每个队列绑定了哪些 routing key？
-- [ ] 消费失败是重试、死信还是告警？
-- [ ] 是否需要 DLX / DLQ？
-- [ ] 是否需要幂等？
-- [ ] prefetch 和消费者并发怎么定？
-- [ ] 如何判断消息没路由到队列？
-- [ ] 管理台看哪些指标？
-
-## 参考
-
-- [RabbitMQ Exchanges](https://www.rabbitmq.com/docs/exchanges)
-- [RabbitMQ Queues](https://www.rabbitmq.com/docs/queues)
-- [RabbitMQ Consumers](https://www.rabbitmq.com/docs/consumers)
-- [RabbitMQ Dead Letter Exchanges](https://www.rabbitmq.com/docs/dlx)
+`routingKey` 用英文点号 `.` 分隔成多个单词，支持两种通配符：
+
+| 通配符 | 含义 | 示例（Binding Key → 匹配结果） |
+| :--- | :--- | :--- |
+| `*` | 精确匹配**一个**单词 | `order.*` 匹配 `order.created`、`order.paid`（不匹配 `order.pay.timeout`） |
+| `#` | 匹配**零个或多个**单词 | `order.#` 匹配 `order.created`、`order.pay.timeout`；`*.created` 匹配 `order.created`、`user.created` |
+
+Topic 非常适合事件种类多、需要让审计/日志/通知模块宽泛订阅一类事件的场景。但灵活也意味着容易失控，团队必须提前约定好 `领域.实体.动作` 风格的路由键规范。
+
+### Fanout Exchange（全量广播）
+
+完全忽略 `routingKey`，直接把消息复制投递到**所有绑定在该 Exchange 上的队列**。适合配置刷新、全局广播通知或“多个下游系统都需要收到同一份事件”的场景。
+
+::: warning 广播的常见误解
+Fanout 是**“每个绑定队列一份”**，而不是“每个消费者实例一份”。如果一个队列下面挂了 3 个微服务实例，它们之间依然是**竞争消费**（一条消息只会被其中一个实例拿到）。想让多个业务都收到同一条消息，正确做法是**每个业务建自己的独立队列**，共同绑定到同一个 Exchange。
+:::
+
+### Headers Exchange（按消息头匹配）
+
+忽略 `routingKey`，根据消息的 `headers` 属性键值（配合 `x-match: all / any`）做匹配。实际工程里极少使用——配置繁琐、排查不如 Direct/Topic 直观，绝大多数业务用 Topic 就足够了。
+
+## Queue 核心参数与消息生命周期
+
+队列负责暂存消息直到消费者确认。声明队列时有几个决定线上行为的关键参数：
+
+| 参数 | 作用 | 业务队列推荐值 |
+| :--- | :--- | :--- |
+| `durable` | 队列元数据是否持久化到磁盘（重启不丢队列） | `true` |
+| `exclusive` | 是否仅允许当前连接独占，连接断开即删 | `false` |
+| `auto-delete` | 最后一个消费者断开后是否自动删除队列 | `false` |
+| `x-message-ttl` | 队列级消息存活时间（毫秒），超时过期 | 按需（延迟/重试队列） |
+| `x-dead-letter-exchange` | 消息变为死信后转发的目标 Exchange | 业务主队列强烈建议配置 |
+| `x-dead-letter-routing-key` | 转发死信时重写的 Routing Key | 与 DLQ 绑定键对齐 |
+| `x-max-length` | 队列最大消息条数，超限时按策略丢弃或转死信 | 按需防内存打爆 |
+
+一条消息在队列里会依次流经：`published → routed → ready → delivered → unacked → acked / nacked / dead-lettered`。打开 RabbitMQ 管理台，最核心的四个监控数字直接对应这些状态：
+
+| 管理台指标 | 含义 | 异常排查方向 |
+| :--- | :--- | :--- |
+| `Ready` | 队列里待投递的消息数 | 持续上涨说明消费速度跟不上生产速度，或消费者已宕机 |
+| `Unacked` | 已推给消费者但尚未收到 ACK 的消息数 | 居高不下说明消费者卡死、下游超时、忘记 ACK 或 `prefetch` 过大 |
+| `Total` | `Ready + Unacked` 总积压量 | 评估整体堆积水位 |
+| `Consumers` | 当前在线监听的消费者数量 | 跌为 `0` 说明应用未启动、监听失败或连接断开 |
+
+## 消费确认（ACK）与预取窗口（Prefetch）
+
+### 手动确认的四种结果
+
+消费者拿到消息后，Broker 不会立刻删掉它，而是移入 `Unacked` 集合等待回执：
+
+| 动作 | Broker 行为 | 推荐场景 |
+| :--- | :--- | :--- |
+| `basicAck` | 确认成功，从队列彻底删除消息 | 业务处理成功、或判定为已处理过的重复消息 |
+| `basicNack(requeue=true)` | 拒绝并重新放回原队列头部 | 极少使用；一旦代码有必现 Bug 会导致无限死循环打爆 CPU 和日志 |
+| `basicNack(requeue=false)` | 拒绝且不回原队列，有 DLX 则转死信 | 不可恢复失败，或转入延迟重试/DLQ 流程 |
+| `basicReject(requeue=false)` | 拒绝单条消息（不支持批量 `multiple`） | 同上，单条拒绝 |
+
+### Prefetch（QoS 预取计数）
+
+`prefetch` 限制了单个消费者最多同时持有多少条 `Unacked` 消息。比如 `prefetch = 10`，Broker 推满 10 条后就会暂停推送，等消费者每 ACK 一条再补发一条。
+
+- **处理慢 / 涉及 DB 事务 / 内存敏感 / 需要公平分发**：`prefetch` 设小（如 `1`~`10`），避免某个慢消费者把消息囤在自己内存里，拖累其他空闲节点。
+- **处理极快且轻量**：可以适当调大以减少网络往返等待。
+- **强顺序要求**：不能随便调大并发和 `prefetch`。
+
+## 实战建模：订单创建后的多下游解耦
+
+假设订单创建后需要异步做三件事：**发优惠券、写审计日志、推消息通知**。千万不要把三段逻辑硬塞进一个队列、让一个消费者串行跑——那样推送超时会直接拖死发券，也没法分别设置重试和死信策略。
+
+标准建模是**一交换机、多业务队列**：
+
+<NoteTree :nodes="[
+  {
+    name: 'order.event.exchange',
+    tag: 'Topic Exchange',
+    note: '订单服务只管发一条 routingKey = order.created 的消息',
+    children: [
+      { name: 'coupon.issue.queue', tag: 'binding: order.created', note: '发券服务独立消费，可多实例横向扩容竞争消费' },
+      { name: 'audit.log.queue', tag: 'binding: order.#', note: '审计服务订阅全部订单事件，慢也不影响发券' },
+      { name: 'push.notify.queue', tag: 'binding: order.created', note: '通知服务独立配重试与 DLQ，失败互不牵连' }
+    ]
+  }
+]" />
+
+### 统一命名规范
+
+清晰的命名能省掉一半排查时间，推荐按 `系统.模块.语义.角色` 命名，坚决杜绝 `test.queue`、`mq.queue1`：
+- **Exchange**：`flashmart.order.event.exchange`、`flashmart.order.dlx.exchange`
+- **Queue**：`flashmart.order.created.queue`、`flashmart.order.created.dlq`（死信统一 `.dlq` 后缀）
+- **Routing Key**：`order.created`、`order.created.failed`
+
+## 死信与全链路防丢全景
+
+死信不是某种特殊格式的消息，而是原队列处理不了、被 Broker 自动转发到 `x-dead-letter-exchange` 的普通消息。触发条件只有三种：**消费者 `nack/reject` 且 `requeue=false`、消息 TTL 过期、队列超过 `x-max-length`**。死信队列（DLQ）不是垃圾桶，必须用来保留失败现场、告警排查与人工重放。
+
+把整条消息链路拉平来看，每一段都有独立的丢失风险，RabbitMQ 只能保护中间几段，业务侧必须补齐首尾防线：
+
+| 链路阶段 | 潜在风险 | 核心保护机制 |
+| :--- | :--- | :--- |
+| 业务写库后发消息 | 事务回滚却发了消息，或提交后应用宕机 | `afterCommit` / Outbox 本地消息表 + 补偿任务 |
+| Producer → Exchange | 网络断连，Broker 未收到 | Publisher Confirm |
+| Exchange → Queue | 路由键/绑定错误，消息无处可去 | `mandatory` + Return Callback / Alternate Exchange |
+| Queue 存储 | Broker 崩溃重启丢内存数据 | `durable` 队列 + `PERSISTENT` 消息（核心用 Quorum Queue） |
+| Consumer 处理 | 业务未完宕机，或异常无限重投 | Manual ACK + 延迟重试 + DLQ |
+| 业务落地 | 网络重试导致重复投递 | 业务幂等（唯一约束 / 消费日志 / 状态机） |

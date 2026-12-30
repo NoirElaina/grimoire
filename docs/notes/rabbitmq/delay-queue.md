@@ -5,154 +5,42 @@ sidebarTitle: 延迟队列
 
 # RabbitMQ 延迟队列
 
-> RabbitMQ 原生没有“普通延迟队列”这个队列类型，常见做法是用 `TTL + DLX`：消息先进入延迟队列，过期后变成死信，再转发到真正的业务队列。
+RabbitMQ 原生并没有内置一种名为 `DelayQueue` 的队列类型。工程里最通用、零插件依赖的实现方式，是巧妙组合 AMQP 的两个原生能力——**消息过期时间（TTL）+ 死信交换机（DLX）**：让消息先进入一个**不挂任何消费者**的缓冲队列静静等待，等 TTL 倒计时归零自然过期变成死信，再由 Broker 自动路由到真正挂着消费者的业务队列。
 
-## 延迟队列的流程
+## 订单 30 分钟超时关单的底层流转
 
-以“订单 30 分钟未支付自动取消”为例：
+<NoteFlow :steps="[
+  { title: '1. 创建订单并投递延迟消息', desc: '订单落库提交后，向 flashmart.order.exchange 发送 routingKey = order.delay 的超时检查消息。' },
+  { title: '2. 暂存缓冲延迟队列（严禁挂消费者）', tag: 'x-message-ttl', desc: '消息进入 flashmart.order.delay.queue 等待 TTL 到期。因为没有消费者来取，它会一直留在队列里直到过期。' },
+  { title: '3. Broker 判定过期并触发死信转发', tag: 'x-dead-letter-exchange', desc: '队列进程发现队头消息已超时，将其标记为死信（x-death 的 reason=expired），重写路由键为 order.timeout 后重新发回 flashmart.order.exchange。' },
+  { title: '4. 业务队列消费并二次核验数据库', desc: '消费者监听 flashmart.order.timeout.queue，拿到消息后查库确认订单仍是待支付，再执行状态条件更新关单并回补库存。' }
+]" />
 
-```text
-用户创建订单
-  -> 发送 order.timeout.delay 消息
-  -> 消息进入 delay queue
-  -> 在 delay queue 等 30 分钟
-  -> 消息过期
-  -> 变成死信
-  -> 转发到 order exchange
-  -> routing key = order.timeout
-  -> 进入 order timeout queue
-  -> 消费者检查订单是否仍未支付
-  -> 未支付则取消订单
-```
+### 队列声明时的三个核心参数（以及容易混淆的 `x-expires`）
 
-重点：
+在底层 `queue.declare` 帧的 `arguments` 字典里，真正起作用的是这三个参数：
 
-- 延迟队列本身通常不挂消费者。
-- 真正处理业务的是过期后转发到的业务队列。
-- 消费者收到消息后还要查数据库确认状态，不能直接取消。
+| 队列参数 | 作用对象 | 单位 / 取值 | 底层行为 |
+| :--- | :--- | :--- | :--- |
+| `x-message-ttl` | **队列里的消息** | 毫秒整数（如 `30 * 1000`） | 消息在队列里停留超过该时长即过期；这是延迟队列的核心计时器 |
+| `x-dead-letter-exchange` | **原队列的死信** | Exchange 名称 | 消息过期、被拒（`requeue=false`）或超长被挤出后，由 Broker 重新投递的目标交换机 |
+| `x-dead-letter-routing-key` | **原队列的死信** | Routing Key | 死信重新投递时覆盖的新路由键，必须和下游业务超时队列的 Binding Key 精确匹配 |
+| `x-expires`（易混！） | **队列本身** | 毫秒整数 | 队列若连续这么久没有任何消费者/声明/读取操作，**整个队列会被直接删除**（用于临时队列清理，千万别配到延迟队列上） |
 
-## 为什么 TTL + DLX 能实现延迟
+## Spring Boot 拓扑声明与核心类解析
 
-RabbitMQ 里消息过期后，如果队列配置了死信交换机，过期消息会被转发到 DLX。
-
-也就是：
-
-```text
-delay.queue
-  x-message-ttl = 30000
-  x-dead-letter-exchange = order.exchange
-  x-dead-letter-routing-key = order.timeout
-
-order.exchange + order.timeout
-  -> order.timeout.queue
-```
-
-延迟效果来自：
-
-```text
-消息在 delay.queue 里等到 TTL 过期
-```
-
-业务触发来自：
-
-```text
-过期后死信转发到真正的业务队列
-```
-
-## 三个参数分别是什么
-
-### `x-message-ttl`
+声明延迟拓扑时用到的核心类职责非常明确：
+- **`ExchangeBuilder` / `DirectExchange`**：构建持久化直连交换机，负责把 `order.delay` 导向缓冲队列、把过期回流后的 `order.timeout` 导向超时处理队列。
+- **`QueueBuilder.durable(...).withArguments(args)`**：把装有 `x-message-ttl`、`x-dead-letter-exchange`、`x-dead-letter-routing-key` 的参数 Map 随队列声明一起发给 Broker。
+- **`BindingBuilder`**：建立两条绑定关系（`order.delay -> delayQueue` 和 `order.timeout -> timeoutQueue`）。
 
 ```java
-args.put("x-message-ttl", 30 * 1000);
-```
-
-含义：
-
-- 队列级消息过期时间。
-- 单位是毫秒。
-- 这里是 30 秒。
-- 消息在这个队列里停留超过 TTL 后，会过期。
-
-注意：这是队列参数，不是 Java 里的定时器。
-
-如果这个队列有消费者，消息可能还没过期就被消费了；所以延迟队列一般不绑定消费者。
-
-### `x-dead-letter-exchange`
-
-```java
-args.put("x-dead-letter-exchange", ORDER_EXCHANGE);
-```
-
-含义：
-
-- 这个队列里的消息变成死信后，转发到哪个 exchange。
-- 这里转发到 `ORDER_EXCHANGE`。
-
-消息变成死信的常见原因：
-
-- TTL 过期。
-- 消费者 `nack` / `reject` 且 `requeue=false`。
-- 队列超过最大长度。
-
-延迟队列主要利用的是第一种：TTL 过期。
-
-### `x-dead-letter-routing-key`
-
-```java
-args.put("x-dead-letter-routing-key", ORDER_TIMEOUT_ROUTING_KEY);
-```
-
-含义：
-
-- 死信转发时使用哪个 routing key。
-- 这里用 `ORDER_TIMEOUT_ROUTING_KEY`。
-
-如果 `ORDER_EXCHANGE` 是 direct exchange，那么必须有一个队列绑定这个 routing key：
-
-```text
-ORDER_EXCHANGE
-  + ORDER_TIMEOUT_ROUTING_KEY
-  -> ORDER_TIMEOUT_QUEUE
-```
-
-否则消息过期后还是可能路由不到业务队列。
-
-## 代码示例：声明延迟队列
-
-常量：
-
-```java
-public final class RabbitMqConfig {
-
-    public static final String ORDER_EXCHANGE = "flashmart.order.exchange";
-
-    public static final String ORDER_DELAY_QUEUE = "flashmart.order.delay.queue";
-    public static final String ORDER_TIMEOUT_QUEUE = "flashmart.order.timeout.queue";
-
-    public static final String ORDER_DELAY_ROUTING_KEY = "order.delay";
-    public static final String ORDER_TIMEOUT_ROUTING_KEY = "order.timeout";
-
-    private RabbitMqConfig() {
-    }
-}
-```
-
-声明 exchange：
-
-```java
+// 常量收口：ORDER_EXCHANGE / ORDER_DELAY_QUEUE / ORDER_TIMEOUT_QUEUE / ORDER_DELAY_ROUTING_KEY / ORDER_TIMEOUT_ROUTING_KEY
 @Bean
 public DirectExchange orderExchange() {
-    return ExchangeBuilder
-        .directExchange(RabbitMqConfig.ORDER_EXCHANGE)
-        .durable(true)
-        .build();
+    return ExchangeBuilder.directExchange(RabbitMqConfig.ORDER_EXCHANGE).durable(true).build();
 }
-```
 
-声明延迟队列：
-
-```java
 @Bean
 public Queue orderDelayQueue() {
     Map<String, Object> args = new HashMap<>();
@@ -160,94 +48,33 @@ public Queue orderDelayQueue() {
     args.put("x-dead-letter-exchange", RabbitMqConfig.ORDER_EXCHANGE);
     args.put("x-dead-letter-routing-key", RabbitMqConfig.ORDER_TIMEOUT_ROUTING_KEY);
 
-    return QueueBuilder
-        .durable(RabbitMqConfig.ORDER_DELAY_QUEUE)
-        .withArguments(args)
-        .build();
+    return QueueBuilder.durable(RabbitMqConfig.ORDER_DELAY_QUEUE).withArguments(args).build();
 }
-```
 
-声明真正处理超时的队列：
-
-```java
 @Bean
 public Queue orderTimeoutQueue() {
-    return QueueBuilder
-        .durable(RabbitMqConfig.ORDER_TIMEOUT_QUEUE)
-        .build();
+    return QueueBuilder.durable(RabbitMqConfig.ORDER_TIMEOUT_QUEUE).build();
 }
-```
 
-绑定延迟队列：
-
-```java
 @Bean
-public Binding orderDelayBinding(Queue orderDelayQueue,
-                                 DirectExchange orderExchange) {
-    return BindingBuilder
-        .bind(orderDelayQueue)
-        .to(orderExchange)
-        .with(RabbitMqConfig.ORDER_DELAY_ROUTING_KEY);
+public Binding orderDelayBinding(Queue orderDelayQueue, DirectExchange orderExchange) {
+    return BindingBuilder.bind(orderDelayQueue).to(orderExchange).with(RabbitMqConfig.ORDER_DELAY_ROUTING_KEY);
 }
-```
 
-绑定超时处理队列：
-
-```java
 @Bean
-public Binding orderTimeoutBinding(Queue orderTimeoutQueue,
-                                   DirectExchange orderExchange) {
-    return BindingBuilder
-        .bind(orderTimeoutQueue)
-        .to(orderExchange)
-        .with(RabbitMqConfig.ORDER_TIMEOUT_ROUTING_KEY);
+public Binding orderTimeoutBinding(Queue orderTimeoutQueue, DirectExchange orderExchange) {
+    return BindingBuilder.bind(orderTimeoutQueue).to(orderExchange).with(RabbitMqConfig.ORDER_TIMEOUT_ROUTING_KEY);
 }
 ```
 
-## 发送延迟消息
+### 收发关键点：绝不监听延迟队列、消费必查数据库状态
 
-订单创建后发送到延迟队列对应的 routing key：
-
-```java
-OrderTimeoutMessage message = new OrderTimeoutMessage(
-    UUID.randomUUID().toString(),
-    order.getId(),
-    order.getOrderNo(),
-    LocalDateTime.now()
-);
-
-rabbitTemplate.convertAndSend(
-    RabbitMqConfig.ORDER_EXCHANGE,
-    RabbitMqConfig.ORDER_DELAY_ROUTING_KEY,
-    message
-);
-```
-
-这条消息不会马上进入 `ORDER_TIMEOUT_QUEUE`。
-
-它会先进入：
-
-```text
-ORDER_DELAY_QUEUE
-```
-
-等 30 秒过期后，再被转发到：
-
-```text
-ORDER_TIMEOUT_QUEUE
-```
-
-## 消费超时消息
-
-消费者监听真正的超时队列：
+发送端把 `OrderTimeoutMessage` 发到 `ORDER_DELAY_ROUTING_KEY`；消费端**只监听 `ORDER_TIMEOUT_QUEUE`**（如果错监听了 `ORDER_DELAY_QUEUE`，消息刚入队就被秒消费，延迟完全失效）。
 
 ```java
 @RabbitListener(queues = RabbitMqConfig.ORDER_TIMEOUT_QUEUE)
-public void handleOrderTimeout(OrderTimeoutMessage message,
-                               Message rawMessage,
-                               Channel channel) throws IOException {
+public void handleOrderTimeout(OrderTimeoutMessage message, Message rawMessage, Channel channel) throws IOException {
     long deliveryTag = rawMessage.getMessageProperties().getDeliveryTag();
-
     try {
         orderTimeoutService.handle(message.orderId());
         channel.basicAck(deliveryTag, false);
@@ -258,362 +85,7 @@ public void handleOrderTimeout(OrderTimeoutMessage message,
 }
 ```
 
-业务处理一定要二次确认状态：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public void handle(Long orderId) {
-    Order order = orderRepository.getById(orderId);
-    if (order == null) {
-        return;
-    }
-
-    if (!order.isWaitingPayment()) {
-        return;
-    }
-
-    orderRepository.cancelTimeoutOrder(orderId);
-}
-```
-
-为什么要查状态：
-
-- 用户可能已经支付。
-- 订单可能已经取消。
-- 消息可能重复投递。
-- 延迟消息只是提醒，不是最终事实。
-
-最终事实仍然是数据库里的订单状态。
-
-## 延迟队列不要挂消费者
-
-延迟队列：
-
-```text
-flashmart.order.delay.queue
-```
-
-一般不监听。
-
-如果你监听了延迟队列：
-
-```java
-@RabbitListener(queues = RabbitMqConfig.ORDER_DELAY_QUEUE)
-```
-
-消息可能刚进去就被消费掉，根本等不到 TTL 过期，也就不会转发到超时队列。
-
-正确监听的是：
-
-```java
-@RabbitListener(queues = RabbitMqConfig.ORDER_TIMEOUT_QUEUE)
-```
-
-## 队列 TTL 和消息 TTL 的区别
-
-队列级 TTL：
-
-```java
-args.put("x-message-ttl", 30 * 1000);
-```
-
-意思是这个队列里的所有消息都是 30 秒后过期。
-
-消息级 TTL：
-
-```java
-rabbitTemplate.convertAndSend(exchange, routingKey, message, msg -> {
-    msg.getMessageProperties().setExpiration("30000");
-    return msg;
-});
-```
-
-意思是只给当前这条消息设置 30 秒过期。
-
-对比：
-
-| 类型 | 配置位置 | 适合场景 |
-| --- | --- | --- |
-| 队列级 TTL | queue argument：`x-message-ttl` | 所有消息延迟时间一样 |
-| 消息级 TTL | message property：`expiration` | 每条消息延迟时间不同 |
-
-如果订单都是 30 分钟超时，队列级 TTL 就够了。
-
-如果不同订单超时时间不一样，消息级 TTL 或延迟插件更合适。
-
-## `x-message-ttl` 和 `x-expires` 别混
-
-`x-message-ttl` 控制的是消息多久过期：
-
-```java
-args.put("x-message-ttl", 30 * 1000);
-```
-
-意思是：
-
-```text
-这个队列里的消息最多存活 30 秒。
-```
-
-`x-expires` 控制的是队列多久不用就删除：
-
-```java
-args.put("x-expires", 10 * 60 * 1000);
-```
-
-意思是：
-
-```text
-这个队列如果 10 分钟没有被使用，就自动删除。
-```
-
-对比：
-
-| 参数 | 控制谁 | 常见用途 |
-| --- | --- | --- |
-| `x-message-ttl` | 消息 | 延迟队列、消息过期 |
-| `x-expires` | 队列 | 临时队列自动删除 |
-
-订单超时延迟队列用的是 `x-message-ttl`，不是 `x-expires`。
-
-## 死信里的 `x-death`
-
-消息进入死信后，RabbitMQ 会给消息加一些死信相关 header，其中常见的是 `x-death`。
-
-它可以帮助判断：
-
-- 消息死信过几次。
-- 从哪个队列死信过来。
-- 死信原因是什么。
-- 最近一次死信时间。
-
-消费者里可以读取：
-
-```java
-@RabbitListener(queues = RabbitMqConfig.ORDER_TIMEOUT_QUEUE)
-public void handle(Message message) {
-    Object xDeath = message.getMessageProperties()
-        .getHeaders()
-        .get("x-death");
-
-    log.info("x-death={}", xDeath);
-}
-```
-
-常见 reason：
-
-| reason | 含义 |
-| --- | --- |
-| `expired` | TTL 过期 |
-| `rejected` | 消费者 reject / nack 且不重新入队 |
-| `maxlen` | 队列长度超过限制 |
-
-做延迟队列时，正常原因通常是：
-
-```text
-expired
-```
-
-如果你看到 `rejected`，说明不是自然延迟到期，而是被消费者拒绝后进来的。
-
-## 延迟队列和重试队列
-
-延迟队列不只可以做订单超时，也可以做失败重试。
-
-消费失败后不要立刻重新入队，而是进入一个“重试延迟队列”：
-
-```text
-业务队列消费失败
-  -> nack(false)
-  -> 进入失败 DLX
-  -> 路由到 retry.5m.queue
-  -> 等 5 分钟 TTL
-  -> 过期后转回原业务 exchange
-  -> 再次进入业务队列消费
-```
-
-示例：
-
-```text
-order.created.queue
-  消费失败
-  -> order.retry.5m.queue
-  5 分钟后
-  -> order.created.queue
-```
-
-这种方式比 `requeue=true` 稳：
-
-- 不会立刻打爆消费者。
-- 可以拉开重试时间。
-- 可以设计最大重试次数。
-- 可以把最终失败消息送进 DLQ。
-
-注意：重试次数通常要结合 `x-death` 或业务重试表判断。
-
-## 多级延迟重试
-
-常见重试梯度：
-
-```text
-第一次失败 -> 1 分钟后重试
-第二次失败 -> 5 分钟后重试
-第三次失败 -> 30 分钟后重试
-再失败 -> 进入人工 DLQ
-```
-
-可以建多个 retry queue：
-
-```text
-order.retry.1m.queue   x-message-ttl = 60000
-order.retry.5m.queue   x-message-ttl = 300000
-order.retry.30m.queue  x-message-ttl = 1800000
-order.failed.dlq
-```
-
-流程：
-
-```text
-business queue
-  -> retry 1m
-  -> business queue
-  -> retry 5m
-  -> business queue
-  -> retry 30m
-  -> business queue
-  -> failed dlq
-```
-
-这部分比订单超时复杂，适合单独抽成“消费失败与重试”笔记。
-
-## TTL + DLX 的局限
-
-### 延迟不一定精确到毫秒
-
-RabbitMQ 不是定时器系统。TTL 到期后，消息会在 Broker 处理过期和死信时转发，不适合追求毫秒级精度。
-
-### 不同延迟时间容易乱
-
-如果用一个队列放不同 TTL 的消息，可能出现前面的长 TTL 消息挡住后面的短 TTL 消息的问题。
-
-所以：
-
-- 固定延迟：用一个 delay queue。
-- 多个固定延迟：建多个 delay queue，例如 `5m`、`30m`、`2h`。
-- 大量不同延迟：考虑延迟插件、定时任务、数据库扫描。
-
-### 队列参数变更麻烦
-
-RabbitMQ 已存在队列的参数不能随便改。
-
-如果你把：
-
-```java
-x-message-ttl = 30000
-```
-
-改成：
-
-```java
-x-message-ttl = 60000
-```
-
-启动时可能因为队列参数不一致报错。开发环境可以删队列重建；生产要走变更方案。
-
-## 和延迟插件的区别
-
-TTL + DLX：
-
-- 不需要额外插件。
-- 适合固定延迟。
-- 逻辑直观。
-- 多延迟时间需要多个队列。
-
-Delayed Message Exchange 插件：
-
-- 可以通过 header 指定延迟时间。
-- 更适合每条消息延迟不同。
-- 需要安装插件。
-- 生产使用前要确认版本、运维和兼容性。
-
-普通订单超时这种固定延迟，先用 TTL + DLX 就可以。
-
-插件模式大概这样发：
-
-```java
-rabbitTemplate.convertAndSend(
-    "order.delayed.exchange",
-    "order.timeout",
-    message,
-    msg -> {
-        msg.getMessageProperties().setHeader("x-delay", 30 * 1000);
-        return msg;
-    }
-);
-```
-
-注意：
-
-- `x-delay` 是延迟插件的 header。
-- `x-message-ttl` 是 RabbitMQ 原生队列参数。
-- 两个不是一回事。
-
-## 和定时任务怎么选
-
-| 方案 | 适合场景 |
-| --- | --- |
-| TTL + DLX | 固定延迟、量不太复杂、RabbitMQ 已经在项目里 |
-| 延迟插件 | 每条消息延迟不同，想直接按消息设置延迟 |
-| 数据库定时扫描 | 需要强可控、可查询、可补偿，延迟精度要求不高 |
-| 调度系统 | 大量定时任务、复杂调度、可视化运维 |
-
-订单 30 分钟未支付取消：
-
-- 中小项目：TTL + DLX 可以。
-- 高可靠订单系统：数据库状态 + 定时扫描 / MQ 只是提醒。
-- 延迟时间非常多变：延迟插件或调度系统更自然。
-
-不要把 RabbitMQ 延迟队列当成精确定时调度平台。
-
-## 常见坑
-
-### 以为 `x-message-ttl` 是延迟执行时间
-
-更准确是：
-
-```text
-消息在这个队列里的存活时间。
-```
-
-只是因为过期后会进入 DLX，所以看起来像“延迟执行”。
-
-### 延迟队列被消费者消费了
-
-延迟队列不要挂消费者。消费者应该监听过期后路由到的业务队列。
-
-### routing key 写错
-
-过期后消息会转发到：
-
-```text
-x-dead-letter-exchange + x-dead-letter-routing-key
-```
-
-如果没有对应 binding，消息还是进不了业务队列。
-
-### 订单超时直接取消
-
-收到超时消息后必须查库：
-
-```text
-订单仍是待支付 -> 取消
-订单已支付 -> 忽略
-订单已取消 -> 忽略
-```
-
-### 延迟消息没有幂等
-
-超时消息可能重复投递。取消订单要用状态条件更新：
+延迟消息本质上只是**“时间到了的提醒信号”**，绝不是最终业务事实——用户可能在第 29 分钟完成了支付，也可能早已手动取消，甚至消息可能被重复投递。因此在 `orderTimeoutService.handle(orderId)` 中必须二次查库，并用数据库状态机条件更新守住并发与幂等底线：
 
 ```sql
 update orders
@@ -622,23 +94,42 @@ where id = ?
   and status = 'WAITING_PAYMENT';
 ```
 
-受影响行数为 1 才说明取消成功。
+只有受影响行数为 `1` 时，才代表本次确实由“待支付”流转为“已取消”，才允许去回补库存。
 
-## 检查清单
+## 底层深挖：为什么消息级 TTL 会触发“队头阻塞”？
 
-- [ ] 延迟队列配置了 `x-message-ttl`。
-- [ ] `x-message-ttl` 单位按毫秒计算。
-- [ ] 延迟队列配置了 `x-dead-letter-exchange`。
-- [ ] 延迟队列配置了 `x-dead-letter-routing-key`。
-- [ ] 死信 exchange + routing key 能路由到业务队列。
-- [ ] 延迟队列没有消费者。
-- [ ] 消费者监听的是业务超时队列。
-- [ ] 消费时会重新查订单状态。
-- [ ] 取消订单用条件更新兜并发。
-- [ ] 失败消息有 DLQ 或日志。
+除了在队列上配统一的 `x-message-ttl`，RabbitMQ 还支持在单条消息的 `MessageProperties` 上通过 `setExpiration("30000")` 单独设置过期时间。但这两者在 Broker 内部的过期检查机制完全不同：
 
-## 参考
+- **队列级 TTL（`x-message-ttl`）**：因为所有消息的存活时长完全相同，先入队的消息必然先过期。RabbitMQ 的队列进程只需要盯住**队头（Head）**，队头一到期立刻清理转发，时间复杂度 $O(1)$，没有任何阻塞问题。
+- **消息级 TTL（`expiration`）**：RabbitMQ 为了避免遍历整个队列（动辄几万条消息）导致 CPU 飙升，**依然只检查队头消息是否过期**！这就引发了经典的**队头阻塞（Head-of-Line Blocking）**：如果先入队一条 30 分钟过期的消息 A，紧接着入队一条 10 秒过期的消息 B，就算 10 秒早就到了，只要 A 还没过期出队，B 就会被死死堵在后面，整整多等 29 分 50 秒才会被发现并转发。
 
-- [RabbitMQ Message TTL](https://www.rabbitmq.com/docs/ttl)
-- [RabbitMQ Dead Letter Exchanges](https://www.rabbitmq.com/docs/dlx)
-- [RabbitMQ Delayed Message Exchange Plugin](https://github.com/rabbitmq/rabbitmq-delayed-message-exchange)
+因此工程上有条铁律：**用原生 TTL + DLX 时，绝不要往同一个延迟队列里混塞不同 `expiration` 的消息。** 固定延迟建单个队列；有几个固定档位（如 `5m`、`30m`、`2h`）就建几个对应队列；每条消息延迟完全动态时，再换延迟插件或数据库调度器。
+
+### 利用 `x-death` 追踪死信来源
+
+消息经由 DLX 转发后，Broker 会自动在 Header 里追加一个名为 `x-death` 的数组（记录原队列 `queue`、死信次数 `count`、时间 `time` 和原因 `reason`）。在消费者里通过 `message.getMessageProperties().getHeaders().get("x-death")` 可以读取：
+- `expired`：正常 TTL 过期（延迟队列预期值）。
+- `rejected`：消费者拒绝且不重入队。
+- `maxlen`：队列超长被挤出。
+
+## 进阶实战：用延迟队列搭多级退避重试
+
+消费失败时如果直接 `requeue=true` 会瞬间打爆下游，利用多个固定 TTL 的重试队列就能做出优雅的指数退避：
+
+<NoteFlow :steps="[
+  { title: '主业务队列消费失败', desc: '捕获可恢复异常，结合 x-death 计数或重试表决定路由到哪一档重试队列。' },
+  { title: '1 分钟重试队列（order.retry.1m.queue）', tag: 'TTL = 60000ms', desc: '到期后通过 DLX 重新路由回原业务队列。' },
+  { title: '5 分钟重试队列（order.retry.5m.queue）', tag: 'TTL = 300000ms', desc: '再次失败拉长间隔，给下游数据库或三方接口留出恢复窗口。' },
+  { title: '30 分钟重试队列 -> 最终 DLQ（order.failed.dlq）', tag: 'TTL = 1800000ms', desc: '超过最大重试次数后停止自动重试，转入人工死信队列并告警。' }
+]" />
+
+## 局限性与四种延迟方案选型
+
+TTL + DLX 还有两个天然局限：一是 RabbitMQ 不是毫秒级精确定时器（转发受 Broker 负载与消费堆积影响）；二是已存在队列的 `x-message-ttl` 无法原地热修改。如果改用延迟插件，发送端通过 `msg.getMessageProperties().setHeader("x-delay", 30 * 1000)` 指定单条延迟（注意 `x-delay` 是插件 Header，与原生 `x-message-ttl` 不同）。
+
+| 方案 | 适用场景 | 核心取舍 |
+| :--- | :--- | :--- |
+| **TTL + DLX** | 固定延迟档位（统一 30 分钟关单、多级重试） | 零插件、最通用稳定；多档位需建多队列 |
+| **延迟消息插件** | 单条延迟完全动态且时长较短（分钟~小时级） | 拓扑极简；但官方插件已停止维护，云托管未必支持 |
+| **数据库定时扫描** | 长期延迟（天/周级）或高可靠核心订单兜底巡检 | 强可控、可查询、可补偿，常与 MQ 搭配使用 |
+| **专业调度系统** | 海量复杂定时任务、需要可视化运维 | 运维成本高，适合平台级需求 |

@@ -5,309 +5,50 @@ sidebarTitle: MCP vs Skills
 
 # MCP 和 Skills 区别
 
-MCP 和 Skills 经常被放在一起讨论，但它们解决的问题不一样。
+在 Agent 工程圈里，**MCP** 和 **Skills** 经常被拿来放在一起比较，甚至有人问“有了 Skills 是不是就不需要 MCP 了？”。其实这两个概念压根不在同一个架构层级上，它们不是竞争替代关系，而是天然互补的搭档。
 
-简单来说：
+一句话就能把边界划得清清楚楚：**MCP 解决“Agent 如何连接外部工具和数据源”（协议层），Skills 解决“Agent 遇到某类任务时应该按什么方法和流程去做”（工作流与经验层）。** 拿现实世界类比，MCP 就像统一接口标准的 USB-C 协议，而 Skill 就像贴在工位上的标准操作手册（SOP）。
 
-```text
-MCP 解决"Agent 怎么连接外部工具和数据源"。
-Skills 解决"Agent 遇到某类任务时应该按什么方法做"。
-```
+## 核心维度全景对比
 
-MCP 是协议层。
-
-Skills 是能力说明和工作流层。
-
-## 对比总览
-
-| 维度 | MCP | Skills |
+| 对比维度 | MCP（Model Context Protocol） | Skills（技能包） |
 | --- | --- | --- |
-| 本质 | 标准通信协议 | 可复用任务说明包 |
-| 解决问题 | 连接工具、资源、提示词 | 固化任务流程、经验、脚本和参考资料 |
-| 运行方式 | Host / Client 通过协议调用 Server | Agent 读取 `SKILL.md` 后按说明执行 |
-| 典型内容 | `tools/list`、`tools/call`、`resources/read` | 触发条件、操作步骤、脚本、资产、引用资料 |
-| 是否执行外部动作 | 可以，通过 MCP tool | 本身不一定执行，通常指导 Agent 调工具或运行脚本 |
-| 是否跨应用复用 | 强，协议标准化 | 中，依赖 Agent 是否支持 Skills |
-| 安全重点 | 鉴权、权限、工具调用确认、输出净化 | 技能来源可信度、指令注入、脚本安全 |
-| 类比 | USB-C / API 协议 | 操作手册 / SOP / 插件说明 |
+| **本质定位** | 标准化跨进程/远程通信协议 | 可复用的任务说明书与资源包 |
+| **核心解决的问题** | 统一接入外部工具、数据资源与提示模板 | 固化重复任务的执行步骤、最佳实践、脚本与参考资料 |
+| **运行方式** | Host / Client 通过 JSON-RPC 调用独立 Server | Agent 按触发条件加载 `SKILL.md` 并遵循其中的指令执行 |
+| **典型组成部分** | `tools/list`、`tools/call`、`resources/read`、`prompts/get` | 触发描述、分步指南、注意事项、配套脚本、模板与资产 |
+| **是否直接产生外部动作** | 是，通过 MCP Tool 在 Server 端真实执行 | 本身不等于工具，而是指导 Agent 去调 Shell、MCP 或本地函数 |
+| **跨应用复用度** | 极高，协议标准化后所有兼容客户端通用 | 中等，依赖宿主 Agent 是否支持加载 Skills 规范 |
+| **安全攻防重点** | **工具执行风险**：鉴权、参数校验、审批、输出净化、防数据外泄 | **行为诱导风险**：来源可信度、防 `SKILL.md` 夹带恶意指令、脚本代码审查 |
 
-## MCP 解决什么
+## 放到真实业务里看二者如何分工
 
-MCP Server 暴露三类能力：
+假设现在有一个企业需求：**“把公司知识库接入 Agent，用来回答员工的规章制度问题。”**
 
-```text
-Tools：可执行动作
-Resources：可读取上下文
-Prompts：可复用提示词模板
-```
+在这个场景里，MCP 和 Skills 各自干的活泾渭分明：
+- **MCP 负责提供“手脚和眼睛”**：暴露知识库检索工具（如 `search_policy`）、文档只读资源（`resources/read`），并在 Server 侧完成员工身份鉴权和部门权限过滤。它不关心“回答员工薪酬问题时话术该怎么说”。
+- **Skill 负责提供“脑子和章法”**：在 `SKILL.md` 里写清回答制度问题的标准 SOP——必须先查最新版本文档、每条结论必须附带出处链接、查不到资料时坚决拒答不许编造、一旦涉及薪酬/合规/离职敏感条款必须附加“请以 HR 官方答复为准”的提示。
 
-典型场景：
+合在一起就是：**Skill 决定“怎么做”，MCP 提供“能调什么”。**
 
-```text
-Agent 需要查数据库。
-Agent 需要读 GitHub issue。
-Agent 需要调用企业 CRM。
-Agent 需要访问本地文件索引。
-Agent 需要通过统一协议发现工具。
-```
+同样地，把 **Function Calling** 和 **A2A** 也放进同一张认知版图里，四个热门词的关系就彻底通透了：
+- **要让模型表达“想调某个函数”的接口机制**：用 **Function Calling**。
+- **要标准化接入外部系统与数据源（可作为 Function Calling 背后的工具提供方）**：用 **MCP**。
+- **要固化团队反复执行的复杂流程与验收标准（指导模型怎么组合调用工具）**：用 **Skills**。
+- **要让多个独立部署的远程 Agent 跨系统协作**：用 **A2A**。
 
-MCP 的关键是协议：
+## 什么时候该用哪一个，以及如何组合落地
 
-```text
-initialize
-  -> capabilities
-  -> tools/list
-  -> tools/call
-  -> resources/list
-  -> resources/read
-```
+选型时别过度设计，按实际痛点对号入座：
+- **该上 MCP 的场景**：多个 Agent 客户端要复用同一套工具、工具跑在独立进程或远程微服务里、需要标准化的能力发现与鉴权审计。如果只是单个应用内部写死的一个小函数，直接当普通本地 Function Tool 注册更省事。
+- **该上 Skills 的场景**：某类高价值任务反复出现（比如写技术笔记、做代码评审、生成特定风格的 PPT、处理 PR 评论）、需要严格遵循固定步骤与验收检查、或者附带了现成的辅助脚本和模板，不想每次对话都手敲几百字长 Prompt。如果只是一次性临时任务，或者单纯想暴露一个业务 API，就别硬写成 Skill。
 
-例如一个 MCP tool：
+在实际研发工作流里，**Skills + MCP 组合使用**才是最强形态。比如“自动生成每周 RAG 评测报告”这个任务：
 
-```json
-{
-  "name": "get_order",
-  "description": "根据订单号查询订单详情",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "orderNo": {
-        "type": "string"
-      }
-    },
-    "required": ["orderNo"]
-  }
-}
-```
+<NoteFlow :steps="[
+  { title: '1. 触发并加载 Skill', desc: 'Agent 识别到“写 RAG 评测报告”意图，加载对应 SKILL.md，获取评测流程、核心指标口径、报告格式与构建验收要求' },
+  { title: '2. 按 SOP 调用 MCP 工具', desc: '遵循 Skill 步骤，依次通过 MCP Server 拉取评测数据集、查询向量库、提取线上 Trace' },
+  { title: '3. 执行分析与落盘', desc: '运行 Skill 配套的计算脚本汇总 Recall/MRR/Faithfulness 指标，再通过 MCP 写入最终报告并完成校验' }
+]" />
 
-Agent 看到这个工具后，可以发起 `tools/call`。
-
-真正执行发生在 MCP Server。
-
-## Skills 解决什么
-
-Skills 更像“任务工作流说明书”。
-
-一个 Skill 通常包含：
-
-```text
-SKILL.md
-  -> 技能名称
-  -> 什么时候使用
-  -> 操作步骤
-  -> 注意事项
-  -> 可选脚本
-  -> 参考资料
-  -> 资产文件
-```
-
-典型场景：
-
-```text
-写技术笔记时应该如何组织结构。
-做代码评审时应该先看哪些文件。
-生成 PPT 时应该使用哪些脚本和模板。
-处理 GitHub PR 评论时应该按什么流程。
-安装某类工具时要遵循哪些约束。
-```
-
-Skill 不一定提供新工具。
-
-它更多是告诉 Agent：
-
-```text
-这类任务怎么做。
-哪些步骤不能漏。
-哪些文件可以参考。
-哪些脚本优先使用。
-完成前怎么验证。
-```
-
-## 一个具体例子
-
-需求：
-
-```text
-帮我把公司知识库接入 Agent，并回答员工制度问题。
-```
-
-MCP 做什么：
-
-```text
-提供知识库检索工具。
-提供文档读取资源。
-提供权限过滤。
-提供员工身份鉴权。
-```
-
-Skills 做什么：
-
-```text
-规定回答员工制度问题的流程。
-要求先检索最新制度文档。
-要求回答必须带来源。
-要求无来源时拒答。
-要求涉及薪酬、合规、离职时提醒用户咨询 HR。
-```
-
-组合起来：
-
-```text
-Skill 决定怎么做。
-MCP 提供能调用什么。
-```
-
-## MCP 和 Function Calling 的关系
-
-Function Calling 是模型和应用之间的工具调用机制。
-
-MCP 是工具来源和工具执行的标准协议。
-
-可以这样接：
-
-```text
-LLM
-  -> 产生 function/tool call
-  -> Host 判断要调用哪个工具
-  -> 如果工具来自 MCP Server
-  -> Host 发 MCP tools/call
-  -> MCP Server 执行
-  -> Host 把结果回填给 LLM
-```
-
-所以 MCP 不是替代 Function Calling。
-
-MCP 可以成为 Function Calling 背后的工具提供方。
-
-## Skills 和 Function Calling 的关系
-
-Skill 不等于工具调用。
-
-Skill 影响的是 Agent 的策略：
-
-```text
-遇到文档任务
-  -> 读取相关 Skill
-  -> 按 Skill 里的步骤行动
-  -> 可能调用 shell
-  -> 可能调用 MCP
-  -> 可能调用普通 function tool
-```
-
-Skill 是“怎么想、怎么做”的流程约束。
-
-Function Calling 是“模型如何请求执行某个工具”的接口机制。
-
-## 什么时候用 MCP
-
-用 MCP：
-
-- 多个 Agent / 客户端要复用同一套工具。
-- 工具在独立进程或远程服务里。
-- 需要工具发现、资源读取和协议化调用。
-- 需要把企业系统接给不同模型或 Agent。
-- 需要标准化鉴权、审计和传输。
-
-不要用 MCP：
-
-- 只是应用内部一个小函数。
-- 工具只给当前代码用。
-- 没有跨进程或跨应用复用需求。
-- 用普通函数工具更简单。
-
-## 什么时候用 Skills
-
-用 Skills：
-
-- 某类任务经常重复。
-- 你希望 Agent 严格按流程做。
-- 任务需要特定脚本、模板、参考资料。
-- 想把经验固化成可复用说明。
-- 想减少每次手写长 prompt。
-
-不要用 Skills：
-
-- 只是一次性任务。
-- 没有固定流程。
-- 只是想暴露一个 API。
-- 技能说明不可信或维护不了。
-
-## 能不能一起用
-
-可以，而且很常见。
-
-例如“写 RAG 评测报告”：
-
-```text
-Skill：
-  - 规定评测流程
-  - 定义指标
-  - 要求输出格式
-  - 要求构建验证
-
-MCP：
-  - 读取评测数据集
-  - 查询向量库
-  - 拉取线上 trace
-  - 写入评测结果
-```
-
-组合后的执行：
-
-```text
-Agent 读取 Skill
-  -> 按流程选择评测数据
-  -> 调 MCP 工具跑检索
-  -> 计算指标
-  -> 输出报告
-```
-
-## 安全差异
-
-### MCP 安全重点
-
-- Server 鉴权。
-- tool 输入校验。
-- 敏感 tool 人工确认。
-- tool 输出净化。
-- 超时、限流、审计。
-- 防止工具组合导致数据外泄。
-
-### Skills 安全重点
-
-- Skill 来源可信。
-- `SKILL.md` 不能夹带恶意指令。
-- 可执行脚本要审查。
-- 不要让 Skill 越权改变系统规则。
-- 不要自动信任第三方技能。
-
-MCP 的风险偏“工具执行”。
-
-Skills 的风险偏“行为诱导”。
-
-## 选型口诀
-
-```text
-要接外部系统：MCP。
-要固化工作流程：Skills。
-要让模型请求执行函数：Function Calling。
-要让多个远程 Agent 协作：A2A。
-```
-
-## 去空话检查
-
-- [ ] 是否区分协议层和工作流层。
-- [ ] 是否知道 MCP 暴露 tools、resources、prompts。
-- [ ] 是否知道 Skills 主要是 `SKILL.md` 指令、资源和脚本。
-- [ ] 是否知道 MCP 可以作为 Function Calling 背后的工具提供方。
-- [ ] 是否知道 Skill 本身不等于工具。
-- [ ] 是否区分工具执行风险和技能指令风险。
-- [ ] 是否知道二者可以组合使用。
-
-## 参考
-
-- [MCP Tools](https://modelcontextprotocol.io/docs/concepts/tools)
-- [MCP Resources](https://modelcontextprotocol.io/docs/concepts/resources)
-- [MCP Prompts](https://modelcontextprotocol.io/docs/concepts/prompts)
-- [Agent Skills – Codex](https://developers.openai.com/codex/skills)
-- [Function Calling](/notes/agents/tool-calling-protocol)
+安全治理上也要针对二者的不同风险分别设防：对 MCP 重点守住**执行面**（Server 鉴权、输入 Schema 校验、高危工具人工确认、输出脱敏与防工具链组合外泄数据）；对 Skills 重点守住**指令面**（严审第三方 `SKILL.md` 来源与附带脚本，防止恶意 Skill 注入越权指令篡改系统最高规则）。两层各自守好边界，Agent 才能既聪明又听话。

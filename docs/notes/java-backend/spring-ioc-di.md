@@ -5,29 +5,13 @@ sidebarTitle: Spring IoC / DI
 
 # Spring IoC 与依赖注入
 
-> Spring 地基里最先要懂的不是注解名字，而是：对象谁创建、依赖谁装配、生命周期谁管理。源码题里再往下问容器启动流程、BeanDefinition、`BeanFactory` 与 `ApplicationContext` 的区别，以及两个后置处理器扩展点。
+学习 Spring 时，很多人的第一反应是去背 `@Component`、`@Autowired`、`@Bean` 这些注解的用法。但真正支撑起整个 Spring 生态的并不是注解语法，而是容器回答的三个底层问题：**对象由谁创建、依赖由谁装配、生命周期由谁托管**。搞懂了 `BeanDefinition`、`BeanFactory` 与 `ApplicationContext` 的分层、容器启动核心 `refresh()` 以及两个后置处理器扩展点，Spring 的上层能力就会从“黑盒魔法”变成清晰的工程结构。
 
-## 什么是 IoC 和 DI
+## 控制反转（IoC）与依赖注入（DI）
 
-IoC（控制反转）是思想：对象的创建和依赖装配的**控制权**从代码本身反转给容器。DI（依赖注入）是 IoC 的落地手段：容器把依赖注入进来。
+**IoC（Inversion of Control，控制反转）**是一种设计思想：在传统代码里，业务类需要自己 `new` 出所依赖的对象，控制权握在业务类手里；引入 IoC 后，对象的创建与依赖关系的组装权被反转交给了外部容器。**DI（Dependency Injection，依赖注入）**则是 IoC 最主流的落地手段——业务类只需声明“我需要什么依赖”，由容器在运行期将合适的实例注入进来。
 
-普通写法是对象自己创建依赖：
-
-```java
-public class OrderService {
-
-    private final OrderMapper orderMapper = new OrderMapper();
-}
-```
-
-问题：
-
-- 强依赖具体实现。
-- 不方便替换测试对象。
-- 对象创建散落在业务代码里。
-- 配置和生命周期不好统一管理。
-
-Spring 写法：
+对比两种写法就能直观看到差别。传统硬编码 `private final OrderMapper orderMapper = new OrderMapper();` 会把业务类死死绑在具体实现上，既没法在单元测试里替换成 Mock 对象，也没法统一接管事务、代理与资源销毁。改成 Spring 的构造器注入后，业务类变得极其干净：
 
 ```java
 @Service
@@ -41,149 +25,106 @@ public class OrderService {
 }
 ```
 
-对象创建和依赖组装交给容器，业务类只声明自己需要什么。
+`OrderService` 不再关心 `OrderMapper` 是怎么生成的、底层是不是动态代理、连接池怎么配，它只依赖接口契约，其余全部交给容器编排。
 
-## BeanDefinition：Bean 的“图纸”
+## `BeanDefinition`：先有“图纸”，再有 Bean 实例
 
-容器不是直接管对象，而是先把每个 Bean 抽象成一份 `BeanDefinition`——描述这个 Bean 怎么造的元数据：
+Spring 容器并不是一上来就疯狂 `new` 对象，而是把“解析配置”和“实例化对象”拆成了两个阶段。无论你是用 `@Component` 包扫描、`@Bean` 工厂方法，还是传统的 XML 配置，Spring 都会先把每个 Bean 抽象成一份元数据描述——**`BeanDefinition`**，注册进 `BeanDefinitionRegistry`（底层是一张 `ConcurrentHashMap<String, BeanDefinition>`）。
 
-| 信息 | 含义 |
+| `BeanDefinition` 核心属性 | 承载的元数据含义 |
 | --- | --- |
-| beanClassName | 类全限定名 |
-| scope | singleton / prototype ... |
-| lazyInit | 是否懒加载 |
-| dependsOn | 依赖哪些 Bean 先创建 |
-| autowireMode | 注入方式 |
-| initMethod / destroyMethod | 初始化 / 销毁方法 |
-| primary | 是否首选 |
+| `beanClassName` | Bean 的全限定类名 |
+| `scope` | 作用域（`singleton`、`prototype`、`request`、`session` 等） |
+| `lazyInit` | 是否延迟到首次 `getBean()` 时才实例化 |
+| `dependsOn` | 声明必须先于当前 Bean 初始化的依赖 Bean |
+| `autowireMode` | 自动装配模式 |
+| `initMethodName` / `destroyMethodName` | 初始化与销毁回调方法名 |
+| `primary` | 同类型多实现时是否作为首选 Bean |
 
-`@Component` 扫描、`@Bean` 方法、XML 配置，最终都被解析成 `BeanDefinition` 注册进 `BeanDefinitionRegistry`。**先有 BeanDefinition，才有 Bean 实例**，这也是为什么能在 Bean 实例化之前通过 `BeanFactoryPostProcessor` 修改它。
+正因为**先有 `BeanDefinition` 图纸，后有 Bean 实例**，Spring 才能在对象真正诞生之前，留出 `BeanFactoryPostProcessor` 这个黄金扩展点，让框架（如占位符替换、MyBatis Mapper 扫描注册、Spring Boot 自动装配）在图纸阶段就把定义改写完毕。
 
-## BeanFactory 和 ApplicationContext
+## `BeanFactory` 与 `ApplicationContext`
 
-| | BeanFactory | ApplicationContext |
+Spring 容器体系有两个核心接口，理解它们的职责边界很重要：
+
+| 对比维度 | `BeanFactory` | `ApplicationContext` |
 | --- | --- | --- |
-| 定位 | 最底层容器接口 | BeanFactory 的扩展 |
-| 加载时机 | 懒加载，getBean 时才造 | 启动时预实例化单例 |
-| 额外能力 | 基本只有 getBean | 事件、国际化、资源加载、自动注册后置处理器 |
+| 架构定位 | 最底层的基础容器接口，面向框架内部 | `BeanFactory` 的子接口，面向开发者的完整应用容器 |
+| 单例加载时机 | 默认懒加载，调用 `getBean()` 时才实例化 | 容器启动阶段（`refresh()`）预实例化所有非懒加载单例 |
+| 扩展能力 | 仅提供基础的 Bean 注册、获取与依赖解析 | 集成事件发布、国际化 `MessageSource`、统一资源加载、自动扫描并注册各类后置处理器 |
 
-项目里用的都是 `ApplicationContext`（如 `AnnotationConfigApplicationContext`、Spring Boot 的 `AnnotationConfigServletWebServerApplicationContext`）。`ApplicationContext` 内部仍然委托一个 `DefaultListableBeanFactory` 干实际的 Bean 管理活。
+在实际项目中，我们打交道的几乎都是 `ApplicationContext` 的具体实现，比如纯注解场景下的 `AnnotationConfigApplicationContext`，以及 Spring Boot Web 项目里的 `AnnotationConfigServletWebServerApplicationContext`。不过在内部实现上，`ApplicationContext` 依然通过组合委托了一个 `DefaultListableBeanFactory` 来完成最核心的 `BeanDefinition` 注册与 Bean 创建工作。
 
-## 容器启动：refresh()
+## 容器启动主干：`AbstractApplicationContext.refresh()`
 
-`ApplicationContext` 启动的核心是 `AbstractApplicationContext.refresh()`，这是一个模板方法，步骤固定：
+整个 Spring 容器的启动过程被固化在 `AbstractApplicationContext.refresh()` 这个经典模板方法里。理顺它的执行顺序，尤其是**后置处理器的执行与注册时机**，就打通了 Spring 源码的任督二脉：
+
+<NoteFlow :steps="[
+  {
+    title: '1. 准备与创建工厂',
+    tag: 'prepareRefresh / obtainFreshBeanFactory / prepareBeanFactory',
+    desc: '记录启动时间、校验必要环境变量，创建并初始化底层 DefaultListableBeanFactory（设置类加载器、SpEL 解析器、忽略自动装配的 Aware 接口等）。'
+  },
+  {
+    title: '2. 执行 BeanFactoryPostProcessor',
+    tag: 'invokeBeanFactoryPostProcessors',
+    desc: '在任何业务 Bean 实例化之前，修改或补充 BeanDefinition。最核心的 ConfigurationClassPostProcessor 在此解析 @Configuration、@ComponentScan、@Import 和 @Bean，完成绝大多数图纸的加载。'
+  },
+  {
+    title: '3. 注册 BeanPostProcessor',
+    tag: 'registerBeanPostProcessors',
+    desc: '实例化并按优先级（PriorityOrdered / Ordered）注册所有 BeanPostProcessor（如负责 @Autowired、@PostConstruct、AOP 代理的处理器），注意此时只是注册，尚未作用于业务 Bean。'
+  },
+  {
+    title: '4. 初始化基础设施与内嵌容器',
+    tag: 'initMessageSource / EventMulticaster / onRefresh / registerListeners',
+    desc: '依次初始化国际化组件、事件广播器、执行子类扩展点 onRefresh()（Spring Boot 在此创建并启动内嵌 Tomcat/Jetty），并注册事件监听器。'
+  },
+  {
+    title: '5. 批量实例化单例并收尾',
+    tag: 'finishBeanFactoryInitialization / finishRefresh',
+    desc: '遍历所有非懒加载的单例 BeanDefinition 逐一创建完整实例（触发之前注册好的 BeanPostProcessor），全部就绪后发布 ContextRefreshedEvent。'
+  }
+]" />
+
+单个 Bean 在第 5 步中经历的实例化、属性填充、初始化与循环依赖解耦，详见 [Spring Bean 生命周期与循环依赖](/notes/java-backend/spring-bean-lifecycle)。
+
+## 两大扩展点：`BeanFactoryPostProcessor` 与 `BeanPostProcessor`
+
+Spring 之所以能长出如此庞大的生态，全靠这两个名字相近、但作用阶段截然不同的后置处理器：
+
+| 扩展点接口 | 作用对象 | 介入时机 | 框架内置代表实现 |
+| --- | --- | --- | --- |
+| `BeanFactoryPostProcessor` | `BeanDefinition`（图纸） | 业务 Bean 实例化**之前**，可增删改元数据 | `ConfigurationClassPostProcessor`（解析配置类与扫描）、`PropertySourcesPlaceholderConfigurer`（解析 `${...}` 占位符） |
+| `BeanPostProcessor` | Bean 实例（成品/半成品） | 业务 Bean 实例化与初始化**前后**，可注入属性或替换为代理对象 | `AutowiredAnnotationBeanPostProcessor`（处理 `@Autowired`）、`CommonAnnotationBeanPostProcessor`（处理 `@PostConstruct` / `@Resource`）、`AbstractAutoProxyCreator`（织入 AOP 代理） |
+
+一句话区分两者：**`BeanFactoryPostProcessor` 改的是“图纸怎么画”，`BeanPostProcessor` 改的是“对象造出来之后怎么加工”。**
+
+## Bean 声明、Full/Lite 代理模式与注入规范
+
+在业务代码里，Spring 提供了语义分层的派生注解：`@Component` 是通用组件基注解；`@Service` 标识业务逻辑层；`@Repository` 标识持久层，且会被 `PersistenceExceptionTranslationPostProcessor` 识别以附带数据访问异常转译能力；`@Controller` 与 `@RestController`（组合了 `@ResponseBody`）标识 Web 控制器层；`@Configuration` 与 `@Bean` 则用于集中装配配置类与第三方组件。日常开发应严格按分层语义标注，不要图省事满屏 `@Component`。
+
+当配置类里一个 `@Bean` 方法直接调用另一个 `@Bean` 方法时，就会牵出一个经典的底层机制——**`@Configuration` 的 Full 模式与 Lite 模式**：
 
 ```java
-public void refresh() {
-    prepareRefresh();                         // 准备：启动时间、环境校验
-    obtainFreshBeanFactory();                 // 创建 BeanFactory，加载 BeanDefinition
-    prepareBeanFactory(beanFactory);          // 配置 BeanFactory（类加载器、忽略接口等）
-    postProcessBeanFactory(beanFactory);
-    invokeBeanFactoryPostProcessors(bf);      // 执行 BeanFactoryPostProcessor（含扫描、@Configuration 解析）
-    registerBeanPostProcessors(beanFactory);  // 注册 BeanPostProcessor（此时还没执行）
-    initMessageSource();                      // 国际化
-    initApplicationEventMulticaster();        // 事件广播器
-    onRefresh();                              // 子类扩展（Spring Boot 在这创建内嵌 Web 容器）
-    registerListeners();                      // 注册监听器
-    finishBeanFactoryInitialization(bf);      // 实例化所有非懒加载单例 Bean
-    finishRefresh();                          // 发布 ContextRefreshedEvent
-}
-```
-
-能把这十来步说出大意，尤其是 **“先执行 BeanFactoryPostProcessor，再注册 BeanPostProcessor，最后 finishBeanFactoryInitialization 才批量造单例 Bean”** 这个顺序，源码题就到位了。单个 Bean 的创建细节（实例化、属性填充、初始化、循环依赖）见 [Bean 生命周期与循环依赖](/notes/java-backend/spring-bean-lifecycle)。
-
-## 两个后置处理器扩展点
-
-这是 Spring 扩展性的核心，面试常对比着问：
-
-| 扩展点 | 作用对象 | 时机 |
-| --- | --- | --- |
-| `BeanFactoryPostProcessor` | BeanDefinition（图纸） | Bean 实例化**之前**，可改定义 |
-| `BeanPostProcessor` | Bean 实例（成品） | Bean 初始化前后，可包装 / 代理 |
-
-- `BeanFactoryPostProcessor`：典型是 `ConfigurationClassPostProcessor`（解析 `@Configuration`/`@ComponentScan`/`@Bean`）和 `PropertySourcesPlaceholderConfigurer`（替换 `${}` 占位符）。
-- `BeanPostProcessor`：`@Autowired` 注入（`AutowiredAnnotationBeanPostProcessor`）、`@PostConstruct`（`CommonAnnotationBeanPostProcessor`）、AOP 织入（`AbstractAutoProxyCreator`）全靠它。
-
-简单来说，**BeanFactoryPostProcessor 改"怎么造"，BeanPostProcessor 改"造出来之后"。**
-
-## 常见 Bean 注解
-
-| 注解 | 用在哪里 | 语义 |
-| --- | --- | --- |
-| `@Component` | 通用组件 | 放进 Spring 容器 |
-| `@Service` | 业务服务 | 表示业务层 Bean |
-| `@Repository` | 数据访问 | 表示持久层 Bean，附带异常转译 |
-| `@Controller` | MVC 控制器 | 返回页面或响应 |
-| `@RestController` | REST 接口 | 返回 JSON |
-| `@Configuration` | 配置类 | 提供 Bean 定义 |
-| `@Bean` | 方法上 | 方法返回值注册为 Bean |
-
-`@Service`/`@Controller` 等都是 `@Component` 的派生注解，扫描机制一致，区别在语义和个别附加处理（如 `@Repository` 的持久层异常转译）。不要把所有类都标 `@Component`，注解语义要和分层一致。
-
-## @Configuration 的代理（full vs lite）
-
-一个高频追问：`@Configuration` 类里一个 `@Bean` 方法调用另一个 `@Bean` 方法，会重复创建对象吗？
-
-```java
-@Configuration
+@Configuration // 默认 proxyBeanMethods = true，即 Full 模式
 public class AppConfig {
 
     @Bean
-    public A a() { return new A(); }
+    public A a() {
+        return new A();
+    }
 
     @Bean
-    public B b() { return new B(a()); }   // 这里调 a()
-}
-```
-
-不会。`@Configuration`（full 模式）的类会被 CGLIB 增强成代理，`@Bean` 方法调用被拦截，发现容器里已有单例就直接返回，保证单例语义。如果是 `@Component` 里的 `@Bean`（lite 模式）则没有这层增强，`a()` 就是普通方法调用，会 new 出新对象。这是 full / lite 配置的关键区别。
-
-## 构造器注入
-
-推荐：
-
-```java
-@Service
-public class ProductService {
-
-    private final ProductMapper productMapper;
-    private final ProductCache productCache;
-
-    public ProductService(ProductMapper productMapper, ProductCache productCache) {
-        this.productMapper = productMapper;
-        this.productCache = productCache;
+    public B b() {
+        return new B(a()); // 调用另一个 @Bean 方法
     }
 }
 ```
 
-优点：
+在默认 Full 模式下，Spring 会在启动期用 **CGLIB** 为 `AppConfig` 生成增强子类代理。当 `b()` 内部调用 `a()` 时，方法调用会被 `BeanMethodInterceptor` 拦截：如果容器里已经存在名为 `a` 的单例 Bean，直接返回容器里的实例，绝不会重复 `new A()`。相反，如果你把 `@Bean` 写在普通 `@Component` 类里，或者显式声明 `@Configuration(proxyBeanMethods = false)`（Lite 模式），Spring 就不会为其生成 CGLIB 代理，此时 `a()` 就是一次纯粹的普通 Java 方法调用，每次都会 `new` 出全新对象。Spring Boot 2.2+ 在大量内置自动配置类里主动开启 `proxyBeanMethods = false`，正是为了在不需要方法间互调时省去 CGLIB 代理的启动耗时与内存开销。
 
-- 依赖不可变。
-- 启动时就能发现缺依赖。
-- 方便单元测试。
-- 不需要字段反射注入。
-
-不推荐字段注入：
-
-```java
-@Autowired
-private ProductMapper productMapper;
-```
-
-问题：
-
-- 依赖不明显。
-- 不方便构造测试对象。
-- 字段可以被外部误改。
-- 循环依赖更容易被隐藏。
-
-补充：单构造器时可省略 `@Autowired`；`@Autowired` 注入由 `AutowiredAnnotationBeanPostProcessor` 处理，按“类型 → `@Qualifier` → 字段名”的顺序确定候选 Bean。
-
-## `@Bean` 什么时候用
-
-自己写的业务类通常用 `@Service`、`@Component`。
-
-第三方对象或需要复杂构造逻辑时用 `@Bean`：
+对于第三方库对象或需要复杂组装逻辑的组件（例如定制序列化器的 `RedisTemplate`、`RabbitTemplate`、`ObjectMapper`、线程池、第三方 SDK Client），统一用 `@Bean` 集中配置：
 
 ```java
 @Configuration
@@ -204,59 +145,11 @@ public class RedisConfig {
 }
 ```
 
-适合 `@Bean` 的对象：
+在业务类内部声明依赖时，**强烈推荐构造器注入，避免字段注入（`@Autowired` 贴在字段上）**。构造器注入能让依赖字段声明为 `final` 保持不可变、在容器启动期就暴露缺失依赖或循环依赖、脱离 Spring 容器也能在单元测试里直接 `new` 出来传入 Mock 对象，且避免了反射直接修改私有字段的隐患。当类只有一个构造器时，`@Autowired` 可以省略。底层 `AutowiredAnnotationBeanPostProcessor` 在解析候选 Bean 时，遵循 **按类型匹配（`byType`） → `@Primary` / `@Qualifier` 筛选 → 按参数/字段名匹配** 的顺序。
 
-- `RedisTemplate`
-- `RabbitTemplate` 定制化配置
-- `ObjectMapper` 扩展模块
-- 第三方 SDK Client
-- 线程池
-- 规则引擎、加密器、限流器
+## 多实现消歧、作用域陷阱与条件装配
 
-## 同类型多个 Bean
-
-如果同一个类型有多个 Bean，Spring 不知道注入哪个。
-
-```java
-@Bean
-public PaymentClient alipayClient() {
-    return new AlipayClient();
-}
-
-@Bean
-public PaymentClient wechatPayClient() {
-    return new WechatPayClient();
-}
-```
-
-注入时要指定：
-
-```java
-@Service
-public class PayService {
-
-    private final PaymentClient alipayClient;
-
-    public PayService(@Qualifier("alipayClient") PaymentClient alipayClient) {
-        this.alipayClient = alipayClient;
-    }
-}
-```
-
-或者用 `@Primary` 指定默认 Bean。
-
-```java
-@Bean
-@Primary
-public PaymentClient defaultPaymentClient() {
-    return new AlipayClient();
-}
-```
-
-工程原则：
-
-- `@Primary` 只能有明确默认实现时用。
-- 多策略场景更推荐注入 `Map<String, PaymentClient>`（Spring 会把 beanName 作为 key 全部注入）。
+如果同一个接口（例如 `PaymentClient`）在容器里有 `alipayClient` 和 `wechatPayClient` 两个实现，直接按类型注入会抛出 `NoUniqueBeanDefinitionException`。除了用 `@Qualifier("alipayClient")` 精准指定或在明确存在默认实现时标注 `@Primary` 之外，面对多渠道、多策略业务，最优雅的写法是直接注入一个 `Map<String, PaymentClient>`——Spring 会自动把该类型的所有 Bean 以 `beanName -> Bean 实例` 的形式打包注入：
 
 ```java
 @Service
@@ -278,161 +171,21 @@ public class PayRouter {
 }
 ```
 
-## Bean 作用域
+关于作用域，Spring 默认全部是 `singleton`（整个容器共享一个实例），此外还有 `prototype`（每次 `getBean` 建新实例）以及 Web 环境下的 `request` / `session`。正因为 Service、Controller、Mapper 都是单例，**严禁在单例 Bean 中用普通成员变量保存用户请求态或临时业务数据**（例如 `private Long currentUserId;`），并发请求进来瞬间就会互相污染。另一个容易踩的坑是**单例 Bean 直接注入 `prototype` Bean**：由于依赖注入只在单例创建时执行一次，拿到的 `prototype` 实例其实被永久固定下来了。若确实需要每次调用获取全新实例，应当注入 `ObjectProvider<T>`（调用 `getObject()`）或使用 `@Lookup` 方法注入。
 
-默认是单例：
+对于启动初始化和优雅销毁，轻量级的 Bean 级初始化可以用 `@PostConstruct`，应用全部就绪后的全局预热（如加载热点配置）优先实现 `ApplicationRunner` 或 `CommandLineRunner`，需要精细控制多组件启停顺序则实现 `SmartLifecycle`；第三方资源（如 `RedissonClient`、连接池）记得在 `@Bean(destroyMethod = "shutdown")` 中显式声明销毁方法。同时切忌在初始化钩子里执行耗时极长或不可控的外部 RPC，否则会直接卡死应用启动。
 
-```text
-singleton：一个容器里一个 Bean 实例
-prototype：每次获取都创建新实例
-request：每个 HTTP 请求一个实例
-session：每个 HTTP Session 一个实例
-```
+在多环境开关与自动装配场景中，条件注解（如 `@ConditionalOnProperty(prefix = "flashmart.pay", name = "enabled", havingValue = "true")`）非常实用，可以让本地开发跳过真实的第三方支付客户端创建，但在业务代码里不要把条件嵌套藏得过深，以免排查时找不到某个 Bean 为何凭空消失。
 
-后端项目里大多数 Service、Mapper、配置类都是单例。
+## 常见 Bean 装配报错与排查路径
 
-单例 Bean 要注意：
+遇到容器启动失败，根据异常类型可以立刻锁定排查方向：
 
-- 不要放用户请求状态。
-- 不要用普通成员变量保存临时业务数据。
-- 可变共享状态要加并发控制。
+| 常见异常 | 核心原因 | 优先排查点 |
+| --- | --- | --- |
+| `NoSuchBeanDefinitionException` | 容器里找不到目标类型的 Bean | 是否漏加 `@Service`/`@Bean`、类是否在启动类包扫描路径外、`@ConditionalOnXxx` 条件是否未满足 |
+| `NoUniqueBeanDefinitionException` | 找到多个同类型候选 Bean 且无法抉择 | 补充 `@Qualifier`、`@Primary`，或改为注入 `List<T>` / `Map<String, T>` |
+| `BeanCurrentlyInCreationException` | 出现无法解开的循环依赖（如构造器互依） | 检查依赖闭环，通过拆出公共组件或事件解耦打破循环 |
+| `UnsatisfiedDependencyException` | 依赖链上的某个上游 Bean 创建失败 | 顺着异常堆栈往下找最底层的 `Caused by`，真正的根因通常藏在最下面 |
 
-错误示例：
-
-```java
-@Service
-public class ExportService {
-
-    private Long currentUserId;
-
-    public void export(Long userId) {
-        this.currentUserId = userId;
-    }
-}
-```
-
-并发请求会互相污染。
-
-还有一个经典坑：**单例 Bean 注入 prototype Bean**，注入只发生一次，拿到的 prototype 其实被“固定”了。要每次拿新的，用 `@Lookup` 方法注入或注入 `ObjectProvider<T>`。
-
-## Bean 生命周期
-
-项目里最常见的是初始化和销毁：
-
-```java
-@Component
-public class CacheWarmupRunner implements ApplicationRunner {
-
-    @Override
-    public void run(ApplicationArguments args) {
-        warmupHotProducts();
-    }
-}
-```
-
-第三方资源销毁：
-
-```java
-@Bean(destroyMethod = "shutdown")
-public RedissonClient redissonClient(Config config) {
-    return Redisson.create(config);
-}
-```
-
-常见初始化方式：
-
-| 方式 | 适合 |
-| --- | --- |
-| `@PostConstruct` | Bean 创建后做轻量初始化 |
-| `ApplicationRunner` | 应用启动后执行一次 |
-| `CommandLineRunner` | 启动后处理命令行参数 |
-| `SmartLifecycle` | 需要控制启动停止顺序 |
-
-不要在初始化里做很慢、不可控的外部调用，否则应用启动会被卡住。完整生命周期顺序（实例化 → 属性填充 → Aware → 初始化 → AOP 代理）见 [Bean 生命周期与循环依赖](/notes/java-backend/spring-bean-lifecycle)。
-
-## 循环依赖
-
-循环依赖：
-
-```text
-AService -> BService -> AService
-```
-
-如果使用构造器注入，Spring 会在启动时暴露问题。
-
-不要用字段注入把循环依赖“绕过去”。更好的做法是拆职责：
-
-```text
-OrderService
-  -> OrderDomainService
-  -> OrderEventPublisher
-```
-
-或者把公共逻辑抽到独立组件：
-
-```text
-UserService -> UserProfileReader
-OrderService -> UserProfileReader
-```
-
-循环依赖通常说明两个类边界不清。Spring 怎么用三级缓存解决 setter / 字段注入的循环依赖、为什么解决不了构造器注入，见 [Bean 生命周期与循环依赖](/notes/java-backend/spring-bean-lifecycle)。
-
-## 条件装配
-
-配置类里常见：
-
-```java
-@Bean
-@ConditionalOnProperty(prefix = "flashmart.pay", name = "enabled", havingValue = "true")
-public PaymentClient paymentClient(PaymentProperties properties) {
-    return new PaymentClient(properties);
-}
-```
-
-适合：
-
-- 某个功能可开关。
-- 本地环境不用创建真实第三方 Client。
-- 不同 profile 用不同实现。
-
-`@ConditionalOnXxx` 是 Spring Boot 自动配置的基石。不要让条件装配藏得太深，出了问题时要能从配置定位为什么某个 Bean 没创建。
-
-## 排查 Bean 问题
-
-常见报错：
-
-| 报错 | 方向 |
-| --- | --- |
-| `NoSuchBeanDefinitionException` | 没注册、扫描不到、条件不满足 |
-| `NoUniqueBeanDefinitionException` | 同类型多个 Bean，没有指定 |
-| `BeanCurrentlyInCreationException` | 循环依赖 |
-| `UnsatisfiedDependencyException` | 依赖链上某个 Bean 创建失败 |
-
-排查顺序：
-
-```text
-1. 看报错里缺的是哪个类型
-2. 看这个类有没有注解或 @Bean
-3. 看包路径是否在启动类扫描范围内
-4. 看是否有 @Conditional 条件
-5. 看是否有多个实现冲突
-6. 看构造器依赖链是否循环
-```
-
-## 去空话检查
-
-- [ ] 能说清 IoC/DI 区别，以及 BeanDefinition 是先于实例的元数据。
-- [ ] 能区分 BeanFactory 与 ApplicationContext，知道后者预实例化单例。
-- [ ] 能讲出 refresh() 的大致步骤和后置处理器执行顺序。
-- [ ] 能区分 BeanFactoryPostProcessor 和 BeanPostProcessor。
-- [ ] 知道 @Configuration full 模式靠 CGLIB 保证 @Bean 单例。
-- [ ] 业务类优先构造器注入，单例不保存请求级状态。
-- [ ] 同类型多个 Bean 使用 `@Qualifier`、`@Primary` 或策略 Map。
-- [ ] 第三方 Client 用 `@Bean` 集中配置。
-- [ ] 能按报错定位 Bean 没创建、创建多个、创建失败。
-
-## 参考
-
-- [Spring Framework IoC Container](https://docs.spring.io/spring-framework/reference/core/beans.html)
-- [Spring Framework Bean Dependencies](https://docs.spring.io/spring-framework/reference/core/beans/dependencies.html)
-- [Spring Framework Container Extension Points](https://docs.spring.io/spring-framework/reference/core/beans/factory-extension.html)
+最后补充一句工程设计心得：如果两个 Service 互相依赖导致启动报错，不要试图改成字段注入去依赖容器缓存“绕过去”。循环依赖本质上是领域边界划分不清的信号，把公共逻辑抽到第三方的 Domain Service 或改用事件发布解耦，才是治本之道。

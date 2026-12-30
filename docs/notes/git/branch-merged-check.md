@@ -3,262 +3,89 @@ title: 判断分支是否已经合并
 sidebarTitle: 分支合并判断
 ---
 
-# 判断分支是否已经合并
+# 判断分支是否已经合并：DAG 血缘与 Patch-ID 双视角
 
-> `git branch --no-merged` 看的是提交历史关系；`git cherry -v` 看的是补丁内容是否等价进入目标分支。两个要一起看。
-
-## 为什么会出现“看起来没合并”
-
-有时候你会看到：
-
-```bash
-git branch -r --no-merged main
-```
-
-输出一些旧分支：
+整理旧仓库时经常遇到一件很困惑的事：跑一条 `git branch -r --no-merged main`，终端吐出一串明明早就上线了的老分支：
 
 ```text
 origin/chore/setup-shadcn-tailwind
 origin/feat/workspace-ui
 ```
 
-直觉上会以为：
+直觉会以为“糟了，这些分支的代码漏合进 `main` 了”。其实不一定。Git 判断一个分支“合没合并”，存在**两套完全不同的标尺**——只看其中一把尺子，很容易误判：
 
-```text
-这些分支还有代码没合到 main。
-```
+| 维度 | 核心命令 | 底层原理 | 局限与盲区 |
+| :--- | :--- | :--- | :--- |
+| **血缘视角** | `git branch -r --no-merged main` | 查提交图（DAG）祖先可达性，底层等价 `git merge-base --is-ancestor <branch> main` | 只要当初走过 `cherry-pick`、`squash merge`、`rebase` 或人工重提交，commit SHA-1 变了、父指针没连上，就会一直误报“未合并” |
+| **补丁视角** | `git cherry -v main <branch>` | 撇开 commit ID，把每个提交的 diff 归一化（去掉行号、空白、元信息）计算 **Patch-ID（`git patch-id`）**，比对 `main` 里有没有等价内容补丁 | 如果当初合入时顺手解过冲突改了两行上下文，算出的 Patch-ID 会变化，仍需配合 `git diff` 人工复核 |
 
-但不一定。
+## 1. 拆解两条核心诊断命令
 
-Git 判断“是否合并”有两个视角：
-
-```text
-历史关系：
-    这个分支的提交是不是 main 历史上的祖先？
-
-补丁内容：
-    这个分支的改动内容是不是已经等价出现在 main？
-```
-
-`--no-merged` 主要看历史关系。
-
-`git cherry -v` 可以帮助看补丁内容。
-
-## `git branch --no-merged`
-
-命令：
-
-```bash
-git branch -r --no-merged main
-```
-
-含义：
-
-```text
-列出远端分支里，尚未被 main 历史包含的分支。
-```
-
-参数解释：
-
-| 部分 | 含义 |
-| --- | --- |
-| `branch` | 查看分支 |
-| `-r` | 只看远端跟踪分支 |
-| `--no-merged main` | 列出没有合并进 `main` 的分支 |
-
-它适合用来发现：
-
-- 还有哪些远端功能分支没并入主线。
-- 哪些旧分支可能需要清理。
-- 哪些分支可能遗漏合并。
-
-但它不能单独证明：
-
-```text
-分支代码一定没进入 main。
-```
-
-## 为什么 `--no-merged` 会有误导
-
-比如一个分支的提交是：
-
-```text
-C---D   old-branch
-```
-
-后来你没有直接 merge 这个分支，而是通过其他方式把改动带进了 main：
-
-- cherry-pick。
-- 手动重新提交。
-- squash merge。
-- 另一个分支包含了同样改动并合入。
-
-这时 main 里有等价代码，但历史关系不是：
-
-```text
-old-branch 是 main 的祖先
-```
-
-所以 `--no-merged` 仍然可能显示它未合并。
-
-## `git cherry -v`
-
-命令：
-
-```bash
-git cherry -v main origin/chore/setup-shadcn-tailwind
-git cherry -v main origin/feat/workspace-ui
-```
-
-含义：
-
-```text
-比较旧分支上的提交补丁是否已经等价存在于 main。
-```
-
-输出前缀很重要：
-
-```text
-- abc1234 commit message
-+ def5678 commit message
-```
-
-含义：
-
-| 前缀 | 意思 |
-| --- | --- |
-| `-` | 这个提交的补丁已经等价进入 `main` |
-| `+` | 这个提交的补丁还没有进入 `main` |
-
-所以：
-
-```text
-全是 -：
-    说明有效改动基本已经被 main 吸收。
-
-出现 +：
-    说明还有补丁没有进入 main。
-```
-
-出现 `+` 时，不要直接 `merge -s ours`。
-
-## 为什么 `git cherry` 更适合看补丁
-
-Git 提交有两个层面：
-
-```text
-commit id:
-    这次提交在历史里的唯一 ID。
-
-patch:
-    这次提交造成的内容变化。
-```
-
-同样的改动，如果用 cherry-pick 或 squash 进入 main，commit id 会变。
-
-但 patch 可能相同。
-
-`git cherry` 就是用来判断：
-
-```text
-虽然 commit id 不同，但这个补丁是不是已经有了。
-```
-
-## 推荐检查流程
-
-### 第一步：看远端未合并分支
+### `git branch -r --no-merged main`
 
 ```bash
 git fetch origin
 git branch -r --no-merged main
 ```
 
-得到候选分支列表。
+- **`git fetch origin`** 必须先跑，否则本地的 `origin/*` 远端跟踪引用可能是几周前的过期快照。
+- **`-r`** 表示只看远端跟踪分支（看本地分支则不加 `-r`，全看用 `-a`）。
+- **`--no-merged main`** 筛选出最新提交不在 `main` 祖先链上的分支。它适合用来发现漏合的功能分支或待清理的旧分支，但**不能单独证明代码没进 `main`**。
 
-### 第二步：逐个看补丁是否已进入 main
-
-```bash
-git cherry -v main origin/分支名
-```
-
-如果全是 `-`：
-
-```text
-有效补丁已经在 main。
-可以考虑 merge -s ours 补历史关系。
-```
-
-如果有 `+`：
-
-```text
-还有改动没进 main。
-需要继续判断这些改动是否要合并、丢弃、重做。
-```
-
-### 第三步：人工看日志和 diff
+### `git cherry -v main <branch>`
 
 ```bash
-git log --oneline --decorate main..origin/分支名
-git diff main...origin/分支名
+git cherry -v main origin/chore/setup-shadcn-tailwind
+git cherry -v main origin/feat/workspace-ui
 ```
 
-这里看：
-
-- 分支上还有哪些提交。
-- 文件差异是不是有价值。
-- 有没有新代码、新配置、新资源文件。
-- 有没有只是历史关系未连接。
-
-### 第四步：决定处理方式
-
-| 情况 | 处理 |
-| --- | --- |
-| 补丁已进入 main，只是历史没连上 | `git merge -s ours --no-ff origin/分支名` |
-| 补丁没进入 main，确实要合 | 正常 `git merge --no-ff origin/分支名` |
-| 补丁没进入 main，但确认废弃 | 不合并，删除或保留分支按团队规范 |
-| 分支太旧且冲突多 | 先评估需求，再 cherry-pick 或重做 |
-
-## `main..branch` 和 `main...branch`
-
-这两个也容易混。
-
-### `main..branch`
-
-```bash
-git log main..origin/feat/workspace-ui
-```
-
-意思是：
+终端会在每条提交前打上 `-` 或 `+` 前缀：
 
 ```text
-列出 branch 有、main 没有的提交。
+- abc1234 初始化 shadcn-vue 与基础样式
++ def5678 调整侧边栏折叠动画
 ```
 
-适合看：
+| 前缀 | 底层含义 | 工程结论 |
+| :---: | :--- | :--- |
+| **`-`** | 该提交的 Patch-ID 在 `main` 中已找到等价补丁 | 改动内容已经被 `main` 吸收 |
+| **`+`** | `main` 中未找到等价补丁 | 仍有未进入 `main` 的改动，**严禁直接 `-s ours`** |
 
-```text
-这个分支上还有哪些提交不在 main 历史里。
-```
+## 2. 最容易记反的两点（`..`）与三点（`...`）
 
-### `main...branch`
+看完 `cherry -v` 后，下一步一定要人工复核日志和文件差异。注意 `..` 和 `...` 在 `git log` 和 `git diff` 里的语义**完全不同**：
 
-```bash
-git diff main...origin/feat/workspace-ui
-```
+- **`git log main..origin/branch`（两点：集合差）**：列出 **`origin/branch` 可达、但 `main` 不可达**的所有提交，也就是“这个分支上还有哪些 commit 不在主线历史里”。如果在 `git log` 里写成三点 `main...origin/branch --left-right`，表示**对称差**（两边各自独有的提交一起列出来）。
+- **`git diff main...origin/branch`（三点：相对共同祖先）**：在 `git diff` 里，三点语法专门表示先算出 `git merge-base main origin/branch` 找到共同祖先，再输出**共同祖先 → `origin/branch`** 的全部改动。它屏蔽了 `main` 后来新增的其他业务代码，只呈现这个旧分支想带来的净变化。
 
-三点 diff 通常表示：
+## 3. 标准的 4 步旧分支排查与处置流程
 
-```text
-从 main 和 branch 的共同祖先开始，看 branch 相对共同祖先的改动。
-```
+1. **刷新远端并列出候选分支**：
+   ```bash
+   git fetch origin
+   git branch -r --no-merged main
+   ```
+2. **逐分支核对补丁指纹**：
+   ```bash
+   git cherry -v main origin/分支名
+   ```
+   全是 `-` 说明有效补丁已进主线；出现 `+` 说明还有改动待人工确认。
+3. **人工看日志与三点 diff**：
+   ```bash
+   git log --oneline --decorate main..origin/分支名
+   git diff main...origin/分支名
+   ```
+   重点核查：还有哪些提交、文件差异有没有价值、有没有遗漏的新代码/新配置/静态资源，还是仅仅历史父指针没连上。
+4. **按核查结论分流处理**：
 
-适合看：
+| 核查结论 | 推荐处置 |
+| :--- | :--- |
+| `cherry -v` 全为 `-`，且人工 diff 确认无遗漏 | `git merge -s ours --no-ff origin/分支名 -m "记录合并..."` 补齐历史血缘 |
+| 存在 `+` 提交，且改动确实需要进 `main` | 走标准 [功能分支合并流程](/notes/git/feature-merge-workflow) 做 `git merge --no-ff` |
+| 存在 `+` 提交，但需求已经确认废弃 | 不合并，按团队规范直接删除旧分支或归档 |
+| 分支年代久远、冲突过多 | 先评估是否还需要该需求，需要则 `cherry-pick` 有效提交或基于最新 `main` 重做 |
 
-```text
-这个分支想带来的整体内容变化是什么。
-```
-
-## 旧分支被 `-s ours` 后会发生什么
+## 4. 执行 `-s ours` 补历史后，提交图会发生什么
 
 执行：
 
@@ -266,70 +93,6 @@ git diff main...origin/feat/workspace-ui
 git merge -s ours --no-ff origin/chore/setup-shadcn-tailwind -m "记录合并 shadcn-vue 与工作台界面分支"
 ```
 
-之后：
+之后，`main` 上会多出一个 merge commit：它的文件内容与合并前的 `main` 完全一致，但它的第二父指针明确指向了 `origin/chore/setup-shadcn-tailwind`。从 DAG 祖先关系看，这个旧分支已被 `main` 完整包含；再次运行 `git branch -r --no-merged main` 时，它就会干净消失。
 
-```text
-main 会多一个 merge commit。
-这个 merge commit 的内容等于当前 main。
-但它的父提交包含 origin/chore/setup-shadcn-tailwind。
-```
-
-于是 Git 历史上认为：
-
-```text
-这个旧分支已经被 main 合并。
-```
-
-再运行：
-
-```bash
-git branch -r --no-merged main
-```
-
-这个分支通常就不会再出现。
-
-## 常见坑
-
-### 只看 `--no-merged`
-
-它只能说明历史没有包含，不一定说明代码没进去。
-
-### 只看 `git cherry`
-
-`git cherry` 看补丁等价，但实际项目还要看文件、配置、分支语义。
-
-最好配合 `git diff` 和人工判断。
-
-### 有 `+` 也用 `-s ours`
-
-这会把没合进去的改动假装合并。
-
-非常危险。
-
-### 没有先 `git fetch`
-
-远端引用可能是旧的。
-
-先：
-
-```bash
-git fetch origin
-```
-
-再判断。
-
-## 记忆版
-
-```text
-branch --no-merged：
-    看历史关系。
-
-git cherry -v：
-    看补丁是否等价进入。
-
-全是 -：
-    可以考虑 ours 补历史。
-
-出现 +：
-    不要 ours，先看差异。
-```
+最后避开四个常见坑：别只看 `--no-merged` 就直接合并、别只看 `git cherry` 不人工看 diff、出现 `+` 绝不用 `-s ours`、判断前千万别忘了先 `git fetch origin`。

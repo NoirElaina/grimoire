@@ -5,578 +5,160 @@ sidebarTitle: Sentinel
 
 # Sentinel 使用笔记
 
-Sentinel 用来做运行时流量治理：
+在微服务架构里，哪怕单个接口的业务逻辑写得再严谨，只要外部流量突发或者某个下游数据库抖动，没有保护机制的系统很快就会把 Tomcat 线程池打满，引发连锁雪崩。Sentinel 的核心思路是把系统里的每一个关键入口、远程调用和消息消费都抽象成**资源（Resource）**，在请求经过时通过责任链式的**插槽链（ProcessorSlotChain）**实时统计指标，一旦触碰预设阈值就立刻限流、降级或触发系统保护，把故障锁死在局部。
 
-```text
-请求进入资源
-  -> Sentinel 判断规则
-  -> 通过 / 限流 / 熔断 / 降级
-```
+## 核心原理：资源、插槽链与滑动时间窗
 
-这篇不讲“Sentinel 很强”，只记项目里怎么落：资源怎么定义、规则怎么配、`blockHandler` 和 `fallback` 怎么写、规则怎么放到 Nacos、哪些链路不能假降级。
-
-## 依赖和基础配置
-
-Spring Cloud Alibaba 项目常用 starter：
-
-```xml
-<dependency>
-    <groupId>com.alibaba.cloud</groupId>
-    <artifactId>spring-cloud-starter-alibaba-sentinel</artifactId>
-</dependency>
-```
-
-配置控制台地址：
+接入 Sentinel 只需要引入 `spring-cloud-starter-alibaba-sentinel`，并在 `application.yml` 里指明控制台地址和客户端上报端口：
 
 ```yaml
 spring:
-  application:
-    name: order-service
   cloud:
     sentinel:
       transport:
-        dashboard: 127.0.0.1:8858
-        port: 8719
+        dashboard: 127.0.0.1:8858 # Sentinel Dashboard 地址
+        port: 8719                # 客户端暴露给控制台拉取监控与推送规则的 HTTP 端口
+      eager: true                 # 启动时立刻向控制台注册，不必等到第一次请求进来
+feign:
+  sentinel:
+    enabled: true                 # 将 OpenFeign 客户端调用自动纳入 Sentinel 资源保护
 ```
 
-说明：
+很多同学初次用 Sentinel 时会疑惑：控制台上为什么刚启动看不到任何接口？因为默认是懒加载初始化，加上 `eager: true` 或先发一笔真实请求，客户端才会通过 `8719` 端口与控制台建立心跳。
 
-| 配置 | 含义 |
-| --- | --- |
-| `dashboard` | Sentinel Dashboard 地址 |
-| `port` | 应用和 Dashboard 通信使用的客户端端口 |
+在底层，每一次受保护的资源调用都会通过 `SphU.entry(resourceName)` 穿过一条由 `SlotChainProvider` 组装的责任链：
 
-Dashboard 主要用于查看资源、配置规则、观察实时数据。
-生产环境规则不要只依赖 Dashboard 临时配置，应用重启后容易丢。
+<NoteFlow :steps="[
+  { title: '构建调用树', tag: 'NodeSelectorSlot / ClusterBuilderSlot', desc: '按调用链路上下文创建 DefaultNode 与资源全局唯一的 ClusterNode，记录调用拓扑关系。' },
+  { title: '滑动窗口统计', tag: 'StatisticSlot', desc: '基于 LeapArray 环形数组实现毫秒级滑动时间窗，无锁 CAS 统计实时 QPS、并发线程数、RT 与异常数。' },
+  { title: '规则实时校验', tag: 'FlowSlot / DegradeSlot / SystemSlot', desc: '依次校验授权、系统负载、流控、热点参数与熔断规则；任何一条不满足立即抛出对应的 BlockException 子类。' },
+  { title: '执行或降级', tag: 'Entry / Tracer', desc: '放行后执行真实业务；若抛出业务异常则由 Tracer.trace(ex) 记入异常指标，供熔断器计算异常比例。' }
+]" />
 
-## 资源是什么
+为了方便监控告警和规则持久化，**资源名一定要稳定且带层级语义**，不要直接把带动态路径参数的原始 URL 当成资源名，推荐统一按 `域.动作` 命名，例如：
 
-Sentinel 的核心不是“接口”，而是 `resource`。
+- 核心业务入口：`order.create`、`order.pay`
+- 远程依赖调用：`remote.user.getById`、`remote.inventory.deduct`
+- 异步消息消费：`mq.orderPaid.consume`
 
-资源可以是：
+## `@SentinelResource`：分清 `blockHandler` 与 `fallback`
 
-```text
-GET:/api/orders/{id}
-order.create
-order.pay
-remote.user.getById
-rabbitmq.orderPaid.consume
-```
-
-资源名建议：
-
-```text
-领域.动作
-remote.下游服务.接口动作
-mq.主题.消费动作
-```
-
-例如：
-
-```text
-order.create
-order.cancel
-remote.user.getById
-remote.inventory.lockStock
-mq.orderPaid.consume
-```
-
-不要这样：
-
-```text
-order.create.1001
-用户下单接口
-/api/orders/1001
-```
-
-资源名要稳定，否则规则没法复用，监控也会碎。
-
-## `@SentinelResource`
-
-方法级资源常用：
+在方法级别通过 `@SentinelResource` 声明资源时，最容易混淆的两个属性是 `blockHandler` 和 `fallback`，它们接管的异常类型截然不同：
 
 ```java
 @Service
-public class OrderService {
+public class OrderFacade {
 
     @SentinelResource(
-            value = "order.create",
-            blockHandler = "createOrderBlockHandler",
-            fallback = "createOrderFallback"
-    )
-    public OrderCreateResult createOrder(CreateOrderCommand command) {
-        return doCreateOrder(command);
-    }
-
-    public OrderCreateResult createOrderBlockHandler(
-            CreateOrderCommand command,
-            BlockException exception
-    ) {
-        return OrderCreateResult.rejected("系统繁忙，请稍后再试");
-    }
-
-    public OrderCreateResult createOrderFallback(
-            CreateOrderCommand command,
-            Throwable throwable
-    ) {
-        return OrderCreateResult.failed("创建订单失败");
-    }
-}
-```
-
-签名规则要记住：
-
-| 方法 | 处理什么 | 签名要求 |
-| --- | --- | --- |
-| `blockHandler` | Sentinel 拦截产生的 `BlockException` | 参数和原方法一致，最后多一个 `BlockException` |
-| `fallback` | 原方法抛出的业务异常 | 参数和原方法一致，或最后多一个 `Throwable` |
-
-两个返回值类型都要和原方法一致。
-
-## 单独放处理类
-
-如果不想把处理方法写在业务类里，可以放到单独类。
-
-```java
-public final class OrderSentinelHandlers {
-
-    private OrderSentinelHandlers() {
-    }
-
-    public static OrderCreateResult createOrderBlockHandler(
-            CreateOrderCommand command,
-            BlockException exception
-    ) {
-        return OrderCreateResult.rejected("系统繁忙，请稍后再试");
-    }
-
-    public static OrderCreateResult createOrderFallback(
-            CreateOrderCommand command,
-            Throwable throwable
-    ) {
-        return OrderCreateResult.failed("创建订单失败");
-    }
-}
-```
-
-使用：
-
-```java
-@SentinelResource(
         value = "order.create",
-        blockHandlerClass = OrderSentinelHandlers.class,
-        blockHandler = "createOrderBlockHandler",
-        fallbackClass = OrderSentinelHandlers.class,
-        fallback = "createOrderFallback"
-)
-public OrderCreateResult createOrder(CreateOrderCommand command) {
-    return doCreateOrder(command);
-}
-```
-
-注意：放到外部类时，处理方法必须是 `static`。
-
-## `blockHandler` 和 `fallback`
-
-### `blockHandler`
-
-处理 Sentinel 主动拦截：
-
-- QPS 超限
-- 线程数超限
-- 熔断打开
-- 系统保护触发
-- 热点参数限流
-
-典型返回：
-
-```java
-return ApiResult.fail("系统繁忙，请稍后再试");
-```
-
-### `fallback`
-
-处理业务方法自己抛出的异常：
-
-- 下游调用失败
-- 业务计算异常
-- 数据不存在
-- 非 Sentinel 的运行时异常
-
-典型返回：
-
-```java
-return ApiResult.fail("业务处理失败");
-```
-
-不要把两者混成一个概念。
-
-如果是限流，应该让用户知道“稍后再试”。
-如果是业务失败，应该返回业务失败原因。
-
-## 流控规则
-
-QPS 流控规则可以理解成：
-
-```text
-resource = order.create
-grade = QPS
-count = 100
-controlBehavior = 快速失败 / 预热 / 匀速排队
-```
-
-适合 QPS 流控：
-
-- 秒杀入口
-- 查询接口
-- 下单入口
-- 文件上传入口
-
-线程数流控可以理解成：
-
-```text
-同一个资源同时允许多少个线程进入
-```
-
-适合保护慢资源：
-
-- 下游慢接口
-- 数据库慢查询
-- 大文件处理
-- 外部 HTTP 调用
-
-经验：
-
-- 入口接口常用 QPS。
-- 慢调用链路常用线程数。
-- 先小范围压测，再定阈值，不要拍脑袋。
-
-## 熔断降级规则
-
-熔断保护的是“不稳定依赖”。
-
-常见判断维度：
-
-| 维度 | 适合场景 |
-| --- | --- |
-| 慢调用比例 | 下游变慢 |
-| 异常比例 | 下游大量失败 |
-| 异常数 | 短时间错误激增 |
-
-例如用户服务变慢：
-
-```text
-resource = remote.user.getById
-strategy = 慢调用比例
-maxRt = 500ms
-比例阈值 = 0.5
-熔断时长 = 10s
-```
-
-含义：
-
-```text
-一段时间内超过 500ms 的调用太多，就短暂熔断 user-service 查询
-```
-
-注意：
-
-- 熔断不是把问题修好。
-- 熔断只是临时保护上游线程。
-- 熔断期间返回什么，要由业务语义决定。
-
-## 热点参数限流
-
-热点参数限流适合这种场景：
-
-```text
-商品详情接口，某个 productId 被打爆
-用户查询接口，某个 userId 被频繁请求
-```
-
-资源：
-
-```java
-@SentinelResource(value = "product.detail")
-public ProductVO getDetail(Long productId) {
-    return productService.getDetail(productId);
-}
-```
-
-热点参数规则一般会指定：
-
-```text
-资源名 = product.detail
-参数索引 = 0
-单机阈值 = 100
-```
-
-含义：
-
-```text
-同一个 productId 的访问超过阈值，就限流
-```
-
-不要把热点参数限流当普通接口限流用。
-它解决的是“少数参数特别热”的问题。
-
-## 系统保护
-
-系统规则保护的是整机：
-
-- Load
-- CPU
-- 平均 RT
-- 入口 QPS
-- 线程数
-
-它不是业务接口规则。
-
-适合做最后保护线：
-
-```text
-系统负载过高时，整体减少入口流量
-```
-
-不要把系统保护当成业务限流。
-业务限流应该落到明确资源上。
-
-## OpenFeign 接 Sentinel
-
-如果项目里 OpenFeign 接入 Sentinel，典型配置：
-
-```yaml
-feign:
-  sentinel:
-    enabled: true
-```
-
-Feign fallback 要非常谨慎：
-
-```java
-@FeignClient(
-        name = "user-service",
-        path = "/api/users",
-        fallbackFactory = UserClientFallbackFactory.class
-)
-public interface UserClient {
-
-    @GetMapping("/{id}")
-    UserProfileResponse getById(@PathVariable("id") Long id);
-}
-```
-
-```java
-@Component
-public class UserClientFallbackFactory implements FallbackFactory<UserClient> {
-
-    @Override
-    public UserClient create(Throwable cause) {
-        return new UserClient() {
-            @Override
-            public UserProfileResponse getById(Long id) {
-                throw new RemoteServiceUnavailableException("用户服务不可用", cause);
-            }
-        };
+        blockHandler = "handleCreateBlock",
+        blockHandlerClass = OrderBlockHandlers.class,
+        fallback = "handleCreateFallback",
+        fallbackClass = OrderFallbacks.class,
+        exceptionsToIgnore = { IllegalArgumentException.class }
+    )
+    public OrderCreateResp createOrder(OrderCreateReq req) {
+        return orderService.create(req);
     }
 }
 ```
 
-不要在关键链路里返回假用户：
+把这几个关键参数拆开看：
 
-```java
-return new UserProfileResponse(id, "默认用户", "", 1);
-```
+- **`blockHandler`（只接管 `BlockException`）**：当请求被限流（`FlowException`）、熔断（`DegradeException`）、热点参数拦截（`ParamFlowException`）、系统保护（`SystemBlockException`）或授权拦截（`AuthorityException`）时触发。方法签名必须与原方法返回值一致、参数列表完全相同，并在最后多出一个 `BlockException ex` 参数。
+- **`fallback`（接管业务 `Throwable`）**：当原方法抛出普通业务异常或运行时异常（非 `BlockException`）时触发，可用于统一兜底或记录异常指标。方法签名与原方法一致，末尾可选增加一个 `Throwable ex` 参数；`exceptionsToIgnore` 可以排除参数校验失败这类不需要触发降级的合法异常。
+- **抽离到外部类时必须是 `public static`**：当指定了 `blockHandlerClass` 或 `fallbackClass` 时，对应的处理方法必须声明为 `public static`，因为 Sentinel 的 `SentinelResourceAspect` 底层通过反射直接调用静态方法，如果忘了加 `static` 会静默失效并直接把原异常抛给上层。
 
-除非这个接口是弱依赖展示数据。
+## 五类核心规则的适用场景与机制
 
-## 规则持久化到 Nacos
+Sentinel 的保护能力可以按维度拆成五类规则，不同规则解决的瓶颈完全不同：
 
-Dashboard 里手动配规则适合调试，不适合生产长期使用。
+<NoteTree :nodes="[
+  {
+    name: 'Sentinel 保护规则体系',
+    tag: '五维治理',
+    note: '按流量入口、下游依赖、热点参数与宿主机负载分层防护',
+    children: [
+      {
+        name: '流量控制（FlowRule）',
+        tag: '限入口',
+        note: '支持 QPS 阈值与并发线程数阈值两种模式',
+        children: [
+          { name: '直接拒绝（Fast Fail）', tag: 'controlBehavior=0', note: '超出阈值立刻抛出 FlowException，适合常规 API 防过载' },
+          { name: '冷启动预热（Warm Up）', tag: 'controlBehavior=1', note: '基于令牌桶在预热时长内将允许 QPS 从 threshold/3 平滑拉升到目标值，防止刚重启的服务被瞬时流量打死' },
+          { name: '匀速排队（Rate Limiter）', tag: 'controlBehavior=2', note: '基于漏桶算法让突发请求按固定间隔匀速通过，超出 maxQueueingTimeMs 再拒绝，适合消息削峰填谷' }
+        ]
+      },
+      {
+        name: '熔断降级（DegradeRule）',
+        tag: '防雪崩',
+        note: '类似断路器状态机（Closed -> Open -> Half-Open），按慢调用比例、异常比例或异常数触发',
+        children: [
+          { name: '慢调用比例（SLOW_REQUEST_RATIO）', tag: '首选策略', note: '统计窗口内 RT 超过 maxRt 的请求占比高于 slowRatioThreshold 且请求数达标，即进入熔断窗口' },
+          { name: '异常比例 / 异常数', tag: 'ERROR_RATIO / COUNT', note: '下游大面积报错时快速熔断，经过 timeWindow 后放行一次探测请求验证恢复情况' }
+        ]
+      },
+      {
+        name: '热点参数限流（ParamFlowRule）',
+        tag: '防单点打爆',
+        note: '按方法参数索引（paramIdx）统计高频 Key，支持给特定爆款商品 ID 或异常大户设置单独例外阈值'
+      },
+      {
+        name: '系统自适应保护（SystemRule）',
+        tag: '保宿主机',
+        note: '从全局入口维度监控 Linux Load1、CPU 使用率、平均 RT、入口 QPS 和并发线程数，按 BBR 思路防止机器彻底失联'
+      },
+      {
+        name: '黑白名单授权（AuthorityRule）',
+        tag: '来源控制',
+        note: '配合 RequestOriginParser 解析调用方 origin（如网关标识、AppKey），按白名单或黑名单拦截非法来源' }
+    ]
+  }
+]" />
 
-生产更推荐接动态数据源，例如 Nacos：
+其中，**慢调用比例熔断**在实战中远比单纯的异常数熔断更重要。因为线上很多时候下游并不是立刻抛 500，而是数据库锁等待或 Full GC 导致接口卡死 5 秒才返回——此时异常率为 0，但上游线程池已经被彻底占满。把慢调用阈值（`count` 即最大允许 RT）和比例阈值配好，才能在线程池耗尽前及时切断慢依赖。
 
-```xml
-<dependency>
-    <groupId>com.alibaba.csp</groupId>
-    <artifactId>sentinel-datasource-nacos</artifactId>
-</dependency>
-```
+## 结合 OpenFeign 与分级降级策略
 
-配置流控规则：
+开启 `feign.sentinel.enabled: true` 后，Sentinel 会自动把每个 OpenFeign 方法注册成形如 `GET:http://user-service/api/v1/users/{userId}` 的资源，并在触发限流或熔断时直接回调你在 `@FeignClient` 上配置的 `FallbackFactory`（详见 [OpenFeign 使用笔记](./openfeign.md)）。
+
+写降级逻辑时，一定要按业务重要性做分级，不能一刀切：
+
+| 依赖类型 | 典型场景 | 合理降级策略 |
+| --- | --- | --- |
+| 非核心弱读依赖 | 商品详情页推荐列表、评论数、用户头像昵称、营销角标 | 返回空集合、默认占位数据或兜底缓存，确保核心页面可打开 |
+| 核心读依赖 | 商品基础价格、可售状态、登录态校验 | 优先回退短周期本地/Redis 缓存；无安全缓存时快速失败并提示重试 |
+| 核心写与账务依赖 | 下单扣库存、支付扣款、余额转账、权限变更 | **严禁返回假成功**，必须明确抛出限流/服务繁忙异常，保护账务与库存一致性 |
+
+## 规则持久化：接入 Nacos 动态数据源
+
+Sentinel Dashboard 默认把规则存在客户端内存中，**应用一重启，所有在控制台里点出来的规则就会全部清空**。生产环境必须引入 `sentinel-datasource-nacos`，把流控、熔断、系统、热点参数和授权规则持久化到 [Nacos](./nacos.md) 的 JSON 配置里：
 
 ```yaml
 spring:
   cloud:
     sentinel:
       datasource:
-        flow-rules:
+        flow:
           nacos:
-            server-addr: 127.0.0.1:8848
-            namespace: dev
+            server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+            namespace: ${NACOS_NAMESPACE:prod}
             group-id: SENTINEL_GROUP
-            data-id: order-service-flow-rules.json
+            data-id: ${spring.application.name}-flow-rules.json
             data-type: json
             rule-type: flow
-```
-
-配置熔断规则：
-
-```yaml
-spring:
-  cloud:
-    sentinel:
-      datasource:
-        degrade-rules:
+        degrade:
           nacos:
-            server-addr: 127.0.0.1:8848
-            namespace: dev
+            server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+            namespace: ${NACOS_NAMESPACE:prod}
             group-id: SENTINEL_GROUP
-            data-id: order-service-degrade-rules.json
+            data-id: ${spring.application.name}-degrade-rules.json
             data-type: json
             rule-type: degrade
 ```
 
-常见 `rule-type`：
+`rule-type` 支持 `flow`、`degrade`、`param-flow`、`system`、`authority` 五种标准类型。客户端启动时通过 `NacosDataSource` 自动加载对应 JSON 并注册监听器；后续只需在 Nacos 修改并发布 JSON（带变更审计和历史回滚），所有实例就会通过 gRPC 推送实时更新本地规则。
 
-| rule-type | 说明 |
-| --- | --- |
-| `flow` | 流控规则 |
-| `degrade` | 熔断降级规则 |
-| `system` | 系统保护规则 |
-| `param-flow` | 热点参数规则 |
-| `authority` | 授权规则 |
-
-不要把规则只配在控制台内存里。
-应用重启、Dashboard 重启、环境迁移时都容易丢。
-
-## Nacos 规则示例
-
-`order-service-flow-rules.json`：
-
-```json
-[
-  {
-    "resource": "order.create",
-    "limitApp": "default",
-    "grade": 1,
-    "count": 100,
-    "strategy": 0,
-    "controlBehavior": 0
-  }
-]
-```
-
-`order-service-degrade-rules.json`：
-
-```json
-[
-  {
-    "resource": "remote.user.getById",
-    "grade": 0,
-    "count": 500,
-    "timeWindow": 10,
-    "minRequestAmount": 20,
-    "statIntervalMs": 1000,
-    "slowRatioThreshold": 0.5
-  }
-]
-```
-
-规则字段和 Sentinel 版本有关，项目里要以当前依赖版本为准。
-不要从网上随手复制一份旧 JSON 就上生产。
-
-## 降级返回怎么设计
-
-降级返回要按业务分级。
-
-### 可以降级展示
-
-```java
-public ProductRecommendVO recommendBlockHandler(Long userId, BlockException exception) {
-    return ProductRecommendVO.empty("推荐服务繁忙");
-}
-```
-
-适合：
-
-- 推荐
-- 画像
-- 标签
-- 非核心展示字段
-
-### 必须明确失败
-
-```java
-public PayResult payBlockHandler(PayCommand command, BlockException exception) {
-    throw new BizException("支付服务繁忙，请稍后重试");
-}
-```
-
-适合：
-
-- 支付
-- 扣库存
-- 创建订单
-- 权限判断
-- 审批状态变更
-
-关键链路不要假成功。
-
-## 常见坑
-
-### 1. 资源名乱写
-
-资源名一旦乱，规则、监控、排查都会乱。
-
-### 2. `blockHandler` 签名不对
-
-必须返回值一致，参数一致，最后多一个 `BlockException`。
-
-### 3. `fallback` 和 `blockHandler` 混用
-
-限流熔断走 `blockHandler`，业务异常走 `fallback`。
-
-### 4. Dashboard 配完就以为生产安全
-
-Dashboard 配置不等于持久化。生产规则要接数据源。
-
-### 5. 所有接口都配降级
-
-不是所有接口都适合降级。核心写链路应该明确失败。
-
-### 6. 阈值拍脑袋
-
-没有压测和线上指标，阈值很容易过松或过紧。
-
-### 7. 把 Sentinel 当补偿系统
-
-Sentinel 只负责运行时保护。
-重试、补偿、对账、最终一致性要业务系统自己设计。
-
-### 8. Feign fallback 返回假对象
-
-假对象会污染业务判断，尤其是权限、支付、库存这类链路。
-
-## 项目检查清单
-
-接 Sentinel 时检查：
-
-- 资源名是否稳定？
-- 哪些是入口资源，哪些是下游依赖资源？
-- 流控规则用 QPS 还是线程数？
-- 熔断规则保护哪个下游？
-- 热点参数限流是否真的需要？
-- `blockHandler` 签名是否正确？
-- `fallback` 是否只处理业务异常？
-- 降级返回是否有业务语义？
-- 核心写链路有没有假成功？
-- 规则是否持久化到 Nacos / 其他数据源？
-- 是否有指标支撑阈值？
-- 是否有监控成功率、限流数、熔断数、RT？
-
-## 参考
-
-- [Sentinel 注解支持](https://sentinelguard.io/zh-cn/docs/annotation-support.html)
-- [Sentinel Resource and Rule](https://sentinelguard.io/en-us/docs/basic-api-resource-rule.html)
-- [Spring Cloud Alibaba Sentinel](https://github.com/alibaba/spring-cloud-alibaba/wiki/sentinel)
+::: tip 生产上线前先演练“触发与恢复”
+限流和熔断规则不是配完就完事的静态文档：在压测环境用低阈值亲自打一次限流，确认 `blockHandler` 返回的 HTTP 状态码和错误码符合 [异常与错误码设计](./exception-error-code.md)，再模拟下游注入 3 秒延迟验证慢调用熔断触发及半开探测恢复，能避免真到流量高峰时才发现 `static` 漏写或异常被全局拦截器吞掉。
+:::

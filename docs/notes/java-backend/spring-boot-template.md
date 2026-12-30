@@ -5,11 +5,11 @@ sidebarTitle: Spring Boot 项目骨架
 
 # Spring Boot 项目骨架
 
-> 新后端项目先把骨架搭对：包结构、配置、异常、校验、日志、健康检查。
+搭一个新 Spring Boot 后端服务时，最忌讳一上来就堆满几十个 starter 依赖，然后把 Controller、Entity、异常捕获和硬编码配置糊成一团。先把最小依赖、模块包结构、环境配置隔离、统一返回与异常拦截、链路追踪和健康检查这几根承重柱立稳，后面加再多业务模块都不会散架。
 
-## 最小依赖
+## 克制地引入最小依赖
 
-Web 项目先别堆太多依赖：
+Web 服务的起点不需要花哨，四个核心 starter 足以跑起标准 HTTP 骨架：
 
 ```xml
 <dependencies>
@@ -17,17 +17,14 @@ Web 项目先别堆太多依赖：
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-web</artifactId>
     </dependency>
-
     <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-validation</artifactId>
     </dependency>
-
     <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-actuator</artifactId>
     </dependency>
-
     <dependency>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-test</artifactId>
@@ -36,81 +33,39 @@ Web 项目先别堆太多依赖：
 </dependencies>
 ```
 
-按需再加：
+项目没用到的中间件千万不要提前塞进 `pom.xml`。Spring Boot 是依赖驱动自动配置的，多引一个没配好的 `spring-boot-starter-data-redis` 或 `spring-boot-starter-security`，就会凭空多出几十个自动配置类和默认拦截器。等到真正落地对应能力时，再按需引入数据库（`spring-boot-starter-jdbc`、`mybatis-plus-spring-boot3-starter`）、Redis（`spring-boot-starter-data-redis`）、安全（`spring-boot-starter-security`）或接口文档（`springdoc-openapi-starter-webmvc-ui`）。
 
-- 数据库：`spring-boot-starter-jdbc`、`mybatis-plus-spring-boot3-starter`。
-- Redis：`spring-boot-starter-data-redis`。
-- 安全：`spring-boot-starter-security`。
-- OpenAPI：`springdoc-openapi-starter-webmvc-ui`。
+## 包结构组织与启动类克制
 
-原则：项目没用到的 starter 不要提前加，依赖越多，自动配置变量越多。
+单模块小 demo 可以直接按技术分层平铺（`controller` / `service` / `mapper` / `entity` / `dto` / `vo`），但只要业务模块超过三四个，平铺结构很快就会导致一个 `controller` 包下挤满几十个类，改一个订单需求得在五六个目录之间来回横跳。更经得起迭代的组织方式是**“公共底座 + 按业务模块优先划分，模块内部再分层”**：
 
-## 推荐包结构
+<NoteTree :nodes="[
+  {
+    name: 'com.example.mall',
+    tag: '根包（启动类所在包）',
+    children: [
+      { name: 'MallApplication.java', note: '保持极简，仅负责启动容器' },
+      {
+        name: 'common/',
+        tag: '公共契约与基础拦截',
+        children: [
+          { name: 'api/', note: 'ApiResult 等统一响应封装' },
+          { name: 'error/', note: 'ErrorCode 错误码枚举' },
+          { name: 'exception/', note: 'BizException 与 GlobalExceptionHandler' },
+          { name: 'web/', note: 'TraceIdFilter、拦截器与上下文 Holder' }
+        ]
+      },
+      { name: 'config/', tag: '全局配置类', note: 'Redis、Jackson、线程池、Swagger 等 @Bean 装配' },
+      {
+        name: 'user/ & order/',
+        tag: '业务模块（高内聚）',
+        note: '每个模块内部独立维护 controller / service / mapper / entity / dto / vo / converter'
+      }
+    ]
+  }
+]" />
 
-按“业务模块 + 分层”放：
-
-```text
-com.example.mall
-├── MallApplication.java
-├── common
-│   ├── api
-│   ├── error
-│   ├── exception
-│   └── web
-├── config
-├── user
-│   ├── controller
-│   ├── service
-│   ├── mapper
-│   ├── entity
-│   ├── dto
-│   ├── vo
-│   └── converter
-└── order
-    ├── controller
-    ├── service
-    ├── mapper
-    ├── entity
-    ├── dto
-    ├── vo
-    └── converter
-```
-
-小项目也可以先按分层：
-
-```text
-controller
-service
-mapper
-entity
-dto
-vo
-config
-common
-```
-
-但项目一旦模块多了，推荐切到“业务模块优先”，不然所有 Controller 堆在一起很快乱。
-
-## 启动类保持干净
-
-```java
-@SpringBootApplication
-public class MallApplication {
-
-    public static void main(String[] args) {
-        SpringApplication.run(MallApplication.class, args);
-    }
-}
-```
-
-启动类里不要塞：
-
-- 业务初始化逻辑。
-- Bean 手动注册大杂烩。
-- 一堆 `@EnableXxx`。
-- 静态工具方法。
-
-初始化逻辑放 `ApplicationRunner`：
+主启动类 `MallApplication` 一定要保持干净，只留 `@SpringBootApplication` 和 `SpringApplication.run(...)`。不要往启动类里塞业务初始化代码、零散的 `@Bean` 方法、一堆 `@EnableXxx` 注解或静态工具方法。如果需要在应用启动就绪后执行一次缓存预热、字典加载或关键配置自检，应当抽成独立的 `ApplicationRunner` 实现类：
 
 ```java
 @Component
@@ -118,203 +73,26 @@ public class StartupChecker implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
-        // 检查必要配置、缓存预热、字典加载
+        // 执行必要配置校验、热点缓存预热或基础字典加载
     }
 }
 ```
 
-## 配置文件拆法
+## 多环境配置拆法与敏感信息边界
 
-`application.yml` 放公共配置：
+配置文件按“公共基线 + 环境覆盖”拆分：`application.yml` 存放应用名、端口、上下文路径和默认激活环境等公共配置；`application-dev.yml` 存放本地数据库地址和模块级 `debug` 日志；`application-prod.yml` 则**绝不硬编码任何真实密码或密钥**，一律用 `${DB_URL}`、`${DB_USERNAME}`、`${DB_PASSWORD}` 这类占位符从环境变量、配置中心（Nacos/Apollo）或密钥管理系统注入，日志级别收紧到 `info`。线上切换环境通过启动参数（`--spring.profiles.active=prod`）或环境变量控制，做到“换环境只换配置，绝不改代码”。更细致的多环境配置优先级与外部化加载规则见 [Spring Boot 配置文件与 Profile](/notes/java-backend/config-profiles)。
 
-```yaml
-spring:
-  application:
-    name: mall-api
-  profiles:
-    active: dev
+## 统一响应、参数校验与全局异常闭环
 
-server:
-  port: 8080
-  servlet:
-    context-path: /api
+后端骨架最能体现工程规范的，是把**统一返回、入参校验、业务异常、全局兜底**四件事串成一条无缝闭环。
 
-management:
-  endpoints:
-    web:
-      exposure:
-        include: health,info
-  endpoint:
-    health:
-      show-details: never
-```
+统一响应载体可以用 Java `record` 定义为不可变的 `ApiResult<T>`，包含 `code`、`message`、`data` 和 `traceId` 四个字段。无论成功还是失败都带上当前请求的 `traceId`，用户截图报错时开发立刻就能精准捞出对应日志。同时要留好例外出口：文件下载流、SSE 流式推送和第三方支付回调接口不要强行包裹这层 JSON。
 
-`application-dev.yml` 放本地配置：
+入口参数校验严格区分两层职责（详细机制见 [Bean Validation 参数校验](/notes/java-backend/bean-validation)）：
+- **格式与边界校验**放在 Request DTO 的约束注解上（如 `@NotBlank`、`@Size`、`@Pattern`），在 Controller 参数前加 `@Valid` 自动触发，并将请求对象转为内部的 Command 对象（`request.toCommand()`）传给 Service，隔离 Web 协议层与领域层。
+- **有状态的业务规则校验**（如手机号是否已注册、库存是否充足、订单状态是否允许支付）放在 Service 层，校验不通过时直接抛出携带 `ErrorCode` 枚举的 `BizException`。
 
-```yaml
-spring:
-  datasource:
-    url: jdbc:mysql://localhost:3306/mall_dev
-    username: root
-    password: root
-
-logging:
-  level:
-    com.example.mall: debug
-```
-
-`application-prod.yml` 放生产占位：
-
-```yaml
-spring:
-  datasource:
-    url: ${DB_URL}
-    username: ${DB_USERNAME}
-    password: ${DB_PASSWORD}
-
-logging:
-  level:
-    root: info
-```
-
-注意：
-
-- 生产密码走环境变量、配置中心、密钥系统，不进 Git。
-- `spring.profiles.active` 在线上通常由启动参数或环境变量控制。
-- 不同环境只改配置，不改代码。
-
-## 统一返回结构
-
-```java
-public record ApiResult<T>(
-    String code,
-    String message,
-    T data,
-    String traceId
-) {
-
-    public static <T> ApiResult<T> ok(T data) {
-        return new ApiResult<>("0", "OK", data, TraceId.get());
-    }
-
-    public static <T> ApiResult<T> fail(String code, String message) {
-        return new ApiResult<>(code, message, null, TraceId.get());
-    }
-}
-```
-
-Controller 示例：
-
-```java
-@RestController
-@RequestMapping("/users")
-public class UserController {
-
-    private final UserService userService;
-
-    public UserController(UserService userService) {
-        this.userService = userService;
-    }
-
-    @PostMapping
-    public ApiResult<Long> create(@Valid @RequestBody CreateUserRequest request) {
-        Long userId = userService.createUser(request.toCommand());
-        return ApiResult.ok(userId);
-    }
-}
-```
-
-如果项目用了统一响应包装器，也要保留“文件下载、SSE、第三方回调”这类不包装的出口。
-
-## 参数校验
-
-请求 DTO：
-
-```java
-public record CreateUserRequest(
-    @NotBlank(message = "用户名不能为空")
-    @Size(max = 30, message = "用户名不能超过30个字符")
-    String username,
-
-    @NotBlank(message = "手机号不能为空")
-    @Pattern(regexp = "^1\\d{10}$", message = "手机号格式不正确")
-    String mobile
-) {
-
-    public CreateUserCommand toCommand() {
-        return new CreateUserCommand(username, mobile);
-    }
-}
-```
-
-Controller 必须加 `@Valid`：
-
-```java
-public ApiResult<Long> create(@Valid @RequestBody CreateUserRequest request) {
-    return ApiResult.ok(userService.createUser(request.toCommand()));
-}
-```
-
-Service 里继续做业务校验：
-
-```java
-if (userRepository.existsByMobile(command.mobile())) {
-    throw new BizException(ErrorCode.USER_MOBILE_EXISTS);
-}
-```
-
-区分两类校验：
-
-- 格式校验：放 DTO 注解。
-- 业务校验：放 Service。
-
-## 全局异常处理
-
-业务异常：
-
-```java
-public class BizException extends RuntimeException {
-
-    private final ErrorCode errorCode;
-
-    public BizException(ErrorCode errorCode) {
-        super(errorCode.message());
-        this.errorCode = errorCode;
-    }
-
-    public ErrorCode errorCode() {
-        return errorCode;
-    }
-}
-```
-
-错误码：
-
-```java
-public enum ErrorCode {
-    USER_MOBILE_EXISTS("USER_001", "手机号已存在"),
-    PARAM_INVALID("COMMON_001", "请求参数不合法"),
-    SYSTEM_ERROR("COMMON_999", "系统繁忙，请稍后再试");
-
-    private final String code;
-    private final String message;
-
-    ErrorCode(String code, String message) {
-        this.code = code;
-        this.message = message;
-    }
-
-    public String code() {
-        return code;
-    }
-
-    public String message() {
-        return message;
-    }
-}
-```
-
-异常处理器：
+最后通过 `@RestControllerAdvice` 标注的 `GlobalExceptionHandler` 收口所有异常（详见 [统一异常与错误码](/notes/java-backend/exception-error-code)）：
 
 ```java
 @RestControllerAdvice
@@ -328,9 +106,7 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ApiResult<Void> handleValidException(MethodArgumentNotValidException exception) {
-        String message = exception.getBindingResult()
-            .getFieldErrors()
-            .stream()
+        String message = exception.getBindingResult().getFieldErrors().stream()
             .findFirst()
             .map(DefaultMessageSourceResolvable::getDefaultMessage)
             .orElse(ErrorCode.PARAM_INVALID.message());
@@ -345,18 +121,11 @@ public class GlobalExceptionHandler {
 }
 ```
 
-注意：最后一个 `Exception` 要打完整日志，但不要把堆栈返回给前端。
+这里最关键的安全底线是：兜底的 `Exception.class` 处理器必须在服务端打印完整堆栈日志，但返回给前端的永远只能是脱敏后的通用提示（如 `COMMON_999` /“系统繁忙，请稍后再试”），绝不能把数据库表名、SQL 报错或 Java 堆栈直接暴露到响应体里。
 
-## Service 层模板
+## Service 层职责边界
 
-```java
-public interface UserService {
-
-    Long createUser(CreateUserCommand command);
-
-    UserVO getUser(Long userId);
-}
-```
+Service 层是承载核心业务语义的地方，而不是 Mapper 的无脑透传层。标准的写操作入口应当显式划定事务边界（`@Transactional(rollbackFor = Exception.class)`），在方法内完成业务校验、状态机流转、多表协作以及领域事件或 MQ 发送入口：
 
 ```java
 @Service
@@ -371,76 +140,23 @@ public class UserServiceImpl implements UserService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public Long createUser(CreateUserCommand command) {
-        if (existsByMobile(command.mobile())) {
+        if (userMapper.countByMobile(command.mobile()) > 0) {
             throw new BizException(ErrorCode.USER_MOBILE_EXISTS);
         }
-
         UserEntity user = UserEntity.create(command.username(), command.mobile());
         userMapper.insert(user);
         return user.getId();
     }
-
-    private boolean existsByMobile(String mobile) {
-        return userMapper.countByMobile(mobile) > 0;
-    }
 }
 ```
 
-Service 里适合放：
+反过来，HTTP 请求头解析、`HttpServletRequest`/`HttpServletResponse` 对象、原生 SQL 拼接以及纯前端展示用的字段拼装，都不应该渗透进 Service 层。
 
-- 业务校验。
-- 状态流转。
-- 事务边界。
-- 多表协作。
-- 领域事件 / MQ 发送入口。
+## `traceId` 链路日志与 Actuator 健康探活
 
-Service 里不适合放：
+为了在并发日志里把同一条请求的所有输出串起来，在最外层的 Servlet Filter 中继承 `OncePerRequestFilter` 实现 `TraceIdFilter`：优先透传上游网关传来的 `X-Trace-Id` 请求头，没有则生成 32 位 UUID；写入 SLF4J 的 `MDC` 并回写响应头，最后务必在 `finally` 中 `MDC.remove("traceId")` 防止 Tomcat 线程池复用引发串日志（完整原理见 [过滤器与拦截器](/notes/java-backend/filter-interceptor)）。在配置文件里加上 `logging.pattern.level=%5p [traceId:%X{traceId}]`，所有日志行就会自动带上链路标识。
 
-- HTTP 参数解析。
-- Servlet 对象。
-- SQL 字符串硬拼。
-- 返回前端专用结构的大量拼装。
-
-## traceId 和日志
-
-请求入口生成 `traceId`：
-
-```java
-public class TraceIdFilter extends OncePerRequestFilter {
-
-    private static final String TRACE_ID = "traceId";
-
-    @Override
-    protected void doFilterInternal(HttpServletRequest request,
-                                    HttpServletResponse response,
-                                    FilterChain filterChain)
-            throws ServletException, IOException {
-        String traceId = Optional.ofNullable(request.getHeader("X-Trace-Id"))
-            .filter(StringUtils::hasText)
-            .orElse(UUID.randomUUID().toString().replace("-", ""));
-
-        MDC.put(TRACE_ID, traceId);
-        response.setHeader("X-Trace-Id", traceId);
-        try {
-            filterChain.doFilter(request, response);
-        } finally {
-            MDC.remove(TRACE_ID);
-        }
-    }
-}
-```
-
-日志格式里带上：
-
-```properties
-logging.pattern.level=%5p [traceId:%X{traceId}]
-```
-
-排查线上问题时，`traceId` 比“你帮我看看刚才那个请求”靠谱很多。
-
-## 健康检查
-
-最小配置：
+健康检查方面，`spring-boot-starter-actuator` 默认功能强大，但也容易成为安全漏勺。生产环境应遵循最小暴露原则：
 
 ```yaml
 management:
@@ -453,28 +169,4 @@ management:
       show-details: never
 ```
 
-生产建议：
-
-- `/actuator/health` 可以给负载均衡探活。
-- 其他 actuator 端点不要随便暴露公网。
-- 如果暴露 `metrics`、`env`、`configprops`，必须加鉴权或内网限制。
-- 自定义健康检查只做轻量判断，不要每次探活跑大 SQL。
-
-## 新项目检查清单
-
-- [ ] 包结构已经统一，后续模块按同一规则放。
-- [ ] `application-dev.yml`、`application-prod.yml` 已拆分。
-- [ ] 敏感配置没有提交到 Git。
-- [ ] DTO / Entity / VO 分开。
-- [ ] Controller 加了 `@Valid`。
-- [ ] 全局异常处理能覆盖参数异常、业务异常、未知异常。
-- [ ] 返回结构包含 `code`、`message`、`data`、`traceId`。
-- [ ] Service 方法有业务语义，不只是 Mapper 透传。
-- [ ] 写操作需要事务的地方已加 `@Transactional(rollbackFor = Exception.class)`。
-- [ ] 日志里能看到 `traceId`。
-- [ ] actuator 只暴露必要端点。
-
-## 参考
-
-- [Spring Boot 外部化配置](https://docs.spring.io/spring-boot/how-to/properties-and-configuration.html)
-- [Spring Boot Actuator Endpoints](https://docs.spring.io/spring-boot/reference/actuator/endpoints.html)
+`/actuator/health` 供 Nginx 或 Kubernetes 探活即可，`show-details: never` 避免向外部泄漏磁盘空间、数据库版本或中间件连接细节。如果监控体系需要采集 `metrics`、`prometheus`、`env` 或 `configprops`，必须隔离到独立管理端口、限制仅内网访问并加上严格鉴权；同时任何自定义 `HealthIndicator` 都只能做毫秒级轻量探活，绝不能在探活接口里执行重型查询。

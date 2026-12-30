@@ -5,195 +5,51 @@ sidebarTitle: 延迟消息插件
 
 # RabbitMQ 延迟消息插件
 
-> RabbitMQ 延迟消息插件的核心是：声明一个 `x-delayed-message` 交换机，发送消息时通过 `x-delay` 指定延迟毫秒数，时间到了再把消息路由到目标队列。
+`rabbitmq_delayed_message_exchange` 插件改变了 RabbitMQ 延迟消息的底层发生位置：**原生的 `TTL + DLX` 是把消息丢进队列里等过期（Queue 层延迟），而延迟插件是直接把消息拦截并暂存在交换机内部（Exchange 层延迟）**，等到单条消息携带的 `x-delay` 倒计时归零，再按常规路由规则投递到目标队列。
 
-## 它和 TTL + DLX 有什么区别
+## 底层原理：交换机本来不存消息，插件是怎么存住的？
 
-### TTL + DLX
+标准 AMQP 协议里，Exchange 只是无状态的内存路由表，绝不持久化消息。安装 `rabbitmq_delayed_message_exchange` 插件后，它在 Broker 内部做了三件事：
 
-流程：
+1. **接管发布入口**：当消息发往类型为 `x-delayed-message` 的交换机时，插件检查 Header 里的 `x-delay`（毫秒整数）。如果没有该 Header 或值 `<= 0`，直接按底层真实路由类型（`x-delayed-type`）立刻转发；如果值 `> 0`，则拦截路由流程。
+2. **写入节点本地 Erlang Mnesia 数据库**：被拦截的消息不会进任何 Queue，而是按 `(到期时间戳, 消息)` 为键写入当前 RabbitMQ 节点本地的 **Mnesia 表**（Erlang 内置分布式数据库，但该插件只存在当前节点本地盘/内存中）。
+3. **Erlang 定时器扫描触发**：插件启动一个独立的 Erlang 进程维护定时调度，按到期时间不断触发，把到期消息从 Mnesia 表取出，交给 `x-delayed-type` 指定的原始交换机逻辑（如 `direct` 或 `topic`）完成真正的队列路由。
 
-```text
-Producer
-  -> normal exchange
-  -> delay queue
-  -> 等待 x-message-ttl
-  -> dead-letter exchange
-  -> business queue
-  -> Consumer
-```
+这也直接解释了为什么它没有 `TTL + DLX` 的**队头阻塞**问题（因为 Mnesia 按到期时间戳索引，短延迟不会排在长延迟后面），同时也埋下了后面会提到的**单点存储与海量堆积隐患**。
 
-特点：
+<NoteFlow :steps="[
+  { title: '方案 A：原生 TTL + DLX（Queue 层延迟）', desc: 'Producer -> 普通 Exchange -> 延迟缓冲队列（等待 x-message-ttl）-> 过期转 DLX -> 业务队列 -> Consumer。零插件、集群高可用友好，但每档延迟需独立队列。' },
+  { title: '方案 B：延迟消息插件（Exchange 层延迟）', desc: 'Producer -> x-delayed-message 交换机（暂存本地 Mnesia 等待单条 x-delay）-> 到期按 x-delayed-type 路由进业务队列 -> Consumer。拓扑极简，天然支持动态延迟。' }
+]" />
 
-- 不需要额外插件。
-- 延迟时间通常绑定在队列上。
-- 不同延迟时间一般要建不同延迟队列。
-- 很适合重试队列和订单超时取消。
+## 插件安装与启用步骤
 
-### 延迟消息插件
-
-流程：
-
-```text
-Producer
-  -> x-delayed-message exchange
-  -> 等待 x-delay
-  -> business queue
-  -> Consumer
-```
-
-特点：
-
-- 需要安装插件。
-- 延迟时间写在每条消息的 `x-delay` header 里。
-- 同一个交换机可以处理不同延迟时间。
-- 拓扑更少，但依赖插件能力和版本兼容。
-
-## 核心概念
-
-### `x-delayed-message`
-
-这是插件提供的新 exchange type。
-
-声明交换机时，不再写普通的：
-
-```text
-direct
-topic
-fanout
-```
-
-而是写：
-
-```text
-x-delayed-message
-```
-
-但是它内部仍然需要知道自己按什么路由规则工作。
-
-所以要额外传一个参数：
-
-```text
-x-delayed-type
-```
-
-比如：
-
-```text
-x-delayed-type = direct
-```
-
-表示这个延迟交换机最终按 direct exchange 的规则路由。
-
-### `x-delay`
-
-`x-delay` 是发送消息时设置的 header。
-
-单位是毫秒。
-
-比如：
-
-```text
-x-delay = 30000
-```
-
-表示这条消息延迟 30 秒后再路由到队列。
-
-如果不带 `x-delay`，消息会像普通消息一样立即路由。
-
-## 安装插件
-
-### 先检查 RabbitMQ 版本
-
-插件版本必须和 RabbitMQ 版本匹配。
-
-先看 RabbitMQ 版本：
+插件 `.ez` 包（Erlang 压缩模块归档）必须与 RabbitMQ 服务端版本严格对应，否则节点可能直接无法启动：
 
 ```bash
-rabbitmq-diagnostics server_version
-```
-
-或者 Docker：
-
-```bash
+# 1. 查看 RabbitMQ 服务端版本与插件存放目录
 docker exec rabbitmq rabbitmq-diagnostics server_version
-```
-
-再去插件 release 页面下载匹配版本的 `.ez` 文件。
-
-不要随便拿一个版本就复制进去，否则可能启动失败。
-
-### 查看插件目录
-
-```bash
-rabbitmq-plugins directories -s
-```
-
-Docker 里可以这样看：
-
-```bash
 docker exec rabbitmq rabbitmq-plugins directories -s
-```
 
-### 复制插件
-
-假设下载到本地的文件是：
-
-```text
-rabbitmq_delayed_message_exchange-4.2.0.ez
-```
-
-复制到容器：
-
-```bash
+# 2. 将从官方 Release 下载的对应版本 .ez 文件拷入容器插件目录
 docker cp rabbitmq_delayed_message_exchange-4.2.0.ez rabbitmq:/plugins/
-```
 
-### 启用插件
-
-```bash
-rabbitmq-plugins enable rabbitmq_delayed_message_exchange
-```
-
-Docker：
-
-```bash
+# 3. 启用插件并重启节点生效
 docker exec rabbitmq rabbitmq-plugins enable rabbitmq_delayed_message_exchange
-```
-
-然后重启 RabbitMQ：
-
-```bash
 docker restart rabbitmq
-```
 
-### 验证是否启用
-
-```bash
+# 4. 验证插件处于已启用状态：[E*] rabbitmq_delayed_message_exchange
 rabbitmq-plugins list | grep delayed
 ```
 
-看到类似：
+## Spring AMQP 集成：核心类与方法逐一拆解
 
-```text
-[E*] rabbitmq_delayed_message_exchange
-```
+在 Spring Boot 中接入延迟插件，一共涉及四个关键类/方法，不要盲目抄代码，搞清每个类的职责：
 
-说明已经启用。
-
-管理后台里创建 Exchange 时，也应该能看到：
-
-```text
-x-delayed-message
-```
-
-这个类型。
-
-## Spring Boot 配置
-
-### 定义延迟交换机
-
-用 `CustomExchange` 最直观：
+- **`CustomExchange`（继承 `AbstractExchange`）**：Spring AMQP 内置的 `DirectExchange`、`TopicExchange`、`FanoutExchange` 的类型名都是写死的，无法表示插件扩展出来的 `x-delayed-message`。因此必须用 `CustomExchange`，手动传入类型字符串 `"x-delayed-message"`，并在构造参数 `arguments` 里写入 `x-delayed-type: direct`（或 `topic`），告诉插件到期后按什么规则路由。如果误用 `new DirectExchange(...)`，`x-delay` 头会被完全无视。
+- **`BindingBuilder.bind(...).to(CustomExchange).with(...).noargs()`**：与普通 `DirectExchange` 绑定不同，绑定到 `CustomExchange` 时最后必须调用 `.noargs()` 才会真正构建出 `Binding` 实例。
+- **`MessageProperties#setDelayLong(Long)`**：底层就是往 AMQP 消息头的 `headers` Map 中写入键为 `"x-delay"` 的长整型毫秒值（旧版 Spring AMQP 为 `setDelay(Integer)`，受 `int` 上限约 24.8 天限制，超长延迟会溢出）。
+- **`MessageProperties#getReceivedDelay()`**：消费端用于读取 Broker 投递过来时附带的延迟观测值。**注意**：如果消费者里还要继续发下一条消息，绝不要把收到的 `x-delay` 头原样拷贝过去，否则会触发意外的二次延迟。
 
 ```java
 @Configuration
@@ -207,13 +63,7 @@ public class RabbitMqConfig {
     public CustomExchange orderDelayedExchange() {
         Map<String, Object> args = new HashMap<>();
         args.put("x-delayed-type", "direct");
-        return new CustomExchange(
-                ORDER_DELAYED_EXCHANGE,
-                "x-delayed-message",
-                true,
-                false,
-                args
-        );
+        return new CustomExchange(ORDER_DELAYED_EXCHANGE, "x-delayed-message", true, false, args);
     }
 
     @Bean
@@ -223,8 +73,7 @@ public class RabbitMqConfig {
 
     @Bean
     public Binding orderTimeoutBinding() {
-        return BindingBuilder
-                .bind(orderTimeoutQueue())
+        return BindingBuilder.bind(orderTimeoutQueue())
                 .to(orderDelayedExchange())
                 .with(ORDER_TIMEOUT_ROUTING_KEY)
                 .noargs();
@@ -232,475 +81,40 @@ public class RabbitMqConfig {
 }
 ```
 
-这里的意思是：
+### 订单超时关闭与动态退避重试实战要点
 
-```text
-先把消息发到 flashmart.order.delayed.exchange。
-交换机收到消息后读取 x-delay。
-到时间后，按 direct 规则和 routing key 路由到 flashmart.order.timeout.queue。
-```
+在订单超时场景里，业务通常结合 **`TransactionSynchronizationManager.registerSynchronization(...)`** 在 `afterCommit()` 中计算 `Duration.between(LocalDateTime.now(), closeDeadlineTime)` 并调用 `setDelayLong(delay.toMillis())` 发往 `ORDER_DELAYED_EXCHANGE`。
 
-注意：
+而在消费端（只监听最终的 `ORDER_TIMEOUT_QUEUE`，绝不监听交换机），必须坚持一条底线：**延迟消息只是触发检查的闹钟，绝不等于“这个订单一定该取消”。** 在 `@Transactional` 业务方法里必须依次校验：
+1. 订单是否存在、当前状态是否仍为 `PENDING_PAYMENT`（用户可能刚好支付或早已手动取消）。
+2. 当前时间是否确实已超过 `closeDeadlineTime`（防止时钟偏移或人工误重放导致提前关单）。
+3. 执行数据库状态条件更新 `cancelOrder(userId, orderId)`，**仅当受影响行数 `affected == 1` 时**，才去调用 `restoreStock(...)` 回补库存。
 
-```text
-延迟消息插件的延迟发生在 exchange 层。
-TTL + DLX 的延迟发生在 queue 层。
-```
+同样地，用它做**动态退避重试**时，只需在消息 Header 里维护一个 `retry-count` 计数器，每次失败按 `0 -> 10s`、`1 -> 30s`、`2 -> 120s` 动态设置 `setDelayLong(...)` 重发回延迟交换机；一旦超过最大次数，立刻改发往 `ORDER_DEAD_EXCHANGE` 终态死信队列，彻底省去建一堆 `retry.10s / retry.30s / retry.2m` 队列的麻烦。
 
-这两点是它们拓扑差异的根。
+## 上生产前必须正视的五个底层硬伤
 
-### 发送延迟消息
+正因为插件底层把未到期消息压在**单节点本地 Mnesia 表**里，且官方维护状态已变，上生产前必须把这五条风险掂量清楚：
 
-发送时设置 `MessageProperties#setDelay`：
+::: danger 五大生产级限制
+1. **官方仓库已停止维护**：`rabbitmq-delayed-message-exchange` 官方已标注不再维护，未来升级 RabbitMQ 主版本或迁移云托管实例时极可能遇到兼容与不支持问题。
+2. **禁用插件直接丢数据**：官方明确提示，一旦禁用该插件，所有暂存在 Mnesia 中尚未到期投递的延迟消息会直接丢失。
+3. **无副本高可用 + 不扛海量堆积**：消息停留在单个节点的 Mnesia 表里，不像 Quorum Queue 有 Raft 多数派副本；如果把 7 天自动确认收货、30 天会员到期提醒这类几十万条长期任务全塞进去，会拖垮节点内存、磁盘与重启恢复速度，节点物理损坏即丢数据。
+4. **`mandatory` 路由保障失效**：普通消息发出去立刻路由，无队列匹配马上触发 `ReturnsCallback`；但延迟消息要在几十分钟后才路由，届时原始 TCP 连接可能早已断开、Binding 可能已变更，`mandatory` 无法按预期保护未来路由。
+5. **非精确定时调度器**：实际消费时刻仍受 Broker 负载、队列积压和消费线程数影响。
+:::
 
-```java
-public void sendOrderTimeoutMessage(OrderCreatedEvent event, Duration delay) {
-    rabbitTemplate.convertAndSend(
-            RabbitMqConfig.ORDER_DELAYED_EXCHANGE,
-            RabbitMqConfig.ORDER_TIMEOUT_ROUTING_KEY,
-            event,
-            message -> {
-                message.getMessageProperties().setMessageId(event.eventId());
-                message.getMessageProperties().setDelayLong(delay.toMillis());
-                return message;
-            }
-    );
-}
-```
+## 选型边界与常见报错
 
-如果你的 Spring AMQP 版本没有 `setDelayLong`，可以用：
+| 业务特征 | 推荐方案 |
+| :--- | :--- |
+| 固定延迟档位（如统一 30 分钟关单、多级重试） | **原生 TTL + DLX** + 数据库定时兜底扫描 |
+| 短期（秒~小时级）、每条延迟动态变化、量级可控 | 可评估延迟插件（必须配套兜底扫描与消费幂等） |
+| 长期预约任务（7 天收货、30 天提醒） | **数据库任务表 + 定时分片扫描** |
+| 海量高并发动态延迟 | 专业调度平台或原生支持延迟队列的中间件 |
 
-```java
-message.getMessageProperties().setDelay((int) delay.toMillis());
-```
+对于电商项目，最稳妥的演进顺序是：**第一版先用原生 `TTL + DLX` → 第二版补齐 Outbox 和数据库兜底扫描 → 只有真的出现高频动态短延迟需求时，再评估插件**。订单业务本身永远要配齐 `pay_expire_time`、`close_deadline_time`、状态条件更新、消费幂等与兜底扫描五道护栏。
 
-但是 `int` 有范围限制。
-
-普通订单 15 分钟、30 分钟这种没问题；特别长的延迟不要这么做。
-
-### 消费者监听正常队列
-
-消费者不监听延迟交换机。
-
-消费者只监听最终的业务队列：
-
-```java
-@RabbitListener(queues = RabbitMqConfig.ORDER_TIMEOUT_QUEUE)
-public void handleOrderTimeoutMessage(OrderCreatedEvent event, Message message) {
-    Integer receivedDelay = message.getMessageProperties().getReceivedDelay();
-    log.info("收到订单超时消息，orderId={}, receivedDelay={}", event.orderId(), receivedDelay);
-
-    orderService.cancelExpiredOrder(event.userId(), event.orderId());
-}
-```
-
-`receivedDelay` 只是用于观察这条消息曾经被延迟过。
-
-不要把收到的 `x-delay` 原样继续传给下一条消息，否则可能导致意外的二次延迟。
-
-## 订单超时取消怎么写
-
-用延迟消息插件做订单超时，拓扑会比 TTL + DLX 简单：
-
-```text
-订单创建成功
-  -> afterCommit 发送 OrderCreatedEvent
-  -> x-delay = 16 分钟
-  -> 到时间后进入 order.timeout.queue
-  -> 消费者调用 cancelExpiredOrder
-```
-
-发送代码：
-
-```java
-private void sendOrderTimeoutAfterCommit(OrderCreatedEvent event, LocalDateTime closeDeadlineTime) {
-    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-        @Override
-        public void afterCommit() {
-            Duration delay = Duration.between(LocalDateTime.now(), closeDeadlineTime);
-            if (delay.isNegative() || delay.isZero()) {
-                delay = Duration.ZERO;
-            }
-
-            rabbitTemplate.convertAndSend(
-                    RabbitMqConfig.ORDER_DELAYED_EXCHANGE,
-                    RabbitMqConfig.ORDER_TIMEOUT_ROUTING_KEY,
-                    event,
-                    message -> {
-                        message.getMessageProperties().setMessageId(event.eventId());
-                        message.getMessageProperties().setDelayLong(delay.toMillis());
-                        return message;
-                    }
-            );
-        }
-    });
-}
-```
-
-消费端仍然要做业务校验：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public void cancelExpiredOrder(Long userId, Long orderId) {
-    OrderDetailVO order = orderMapper.selectOrderDetail(userId, orderId);
-    if (order == null || !"PENDING_PAYMENT".equals(order.getStatus())) {
-        return;
-    }
-
-    if (LocalDateTime.now().isBefore(order.getCloseDeadlineTime())) {
-        return;
-    }
-
-    int affected = orderMapper.cancelOrder(userId, orderId);
-    if (affected == 0) {
-        return;
-    }
-
-    restoreStock(orderMapper.selectOrderItems(orderId));
-}
-```
-
-不要因为用了插件就省掉这些判断。
-
-原因是：
-
-- 消息可能重复消费。
-- 消息可能晚到。
-- 消息可能被人工重新投递。
-- 订单可能已经支付。
-- 订单可能已经被用户取消。
-
-延迟插件只解决“过一段时间再投递”，不解决业务幂等。
-
-## 动态延迟重试
-
-延迟插件也常用于失败重试。
-
-比如消费失败后，不马上重试，而是：
-
-```text
-第 1 次失败：10 秒后重试
-第 2 次失败：30 秒后重试
-第 3 次失败：2 分钟后重试
-超过次数：进入死信队列
-```
-
-发送重试消息：
-
-```java
-private void sendRetryMessage(OrderCreatedEvent event, int retryCount) {
-    long delayMillis = switch (retryCount) {
-        case 0 -> 10_000L;
-        case 1 -> 30_000L;
-        case 2 -> 120_000L;
-        default -> -1L;
-    };
-
-    if (delayMillis < 0) {
-        rabbitTemplate.convertAndSend(
-                RabbitMqConfig.ORDER_DEAD_EXCHANGE,
-                RabbitMqConfig.ORDER_DEAD_ROUTING_KEY,
-                event
-        );
-        return;
-    }
-
-    rabbitTemplate.convertAndSend(
-            RabbitMqConfig.ORDER_DELAYED_EXCHANGE,
-            RabbitMqConfig.ORDER_TIMEOUT_ROUTING_KEY,
-            event,
-            message -> {
-                message.getMessageProperties().setHeader("retry-count", retryCount + 1);
-                message.getMessageProperties().setDelayLong(delayMillis);
-                return message;
-            }
-    );
-}
-```
-
-这种写法比建多个重试队列更灵活。
-
-但是核心点不变：
-
-```text
-重试必须有最大次数。
-最终失败必须有死信兜底。
-消费者必须幂等。
-```
-
-## 不适合什么场景
-
-延迟消息插件不要无脑用。
-
-尤其不适合：
-
-- 延迟几天、几周、几个月的长期任务。
-- 堆积几十万、几百万条延迟消息。
-- 强依赖集群高可用的核心调度。
-- 需要精确到秒级甚至毫秒级执行的定时任务。
-- 无法接受插件维护状态和版本兼容风险的系统。
-
-更合适的替代方案：
-
-| 场景 | 更推荐 |
-| --- | --- |
-| 固定延迟重试 | TTL + DLX |
-| 订单超时关闭 | TTL + DLX + 兜底扫描 |
-| 长期预约任务 | 数据库任务表 + 调度器 |
-| 大量延迟任务 | 专门的调度系统或支持延迟的消息中间件 |
-| 核心交易消息可靠性 | outbox + MQ + 幂等消费 |
-
-## 插件的关键限制
-
-### 当前官方插件不再维护
-
-RabbitMQ 官方插件仓库已经标注该项目不再维护。
-
-这意味着新项目选型时要特别谨慎。
-
-不要只看到它用起来方便，就把核心链路压在它上面。
-
-### 不适合长期调度
-
-官方说明里也强调，它更适合延迟几秒、几分钟、几小时，最多一两天这种短期延迟。
-
-如果你要做：
-
-```text
-7 天后自动确认收货
-30 天后会员到期提醒
-半年后预约通知
-```
-
-不要把消息一直压在 RabbitMQ 延迟插件里。
-
-这类任务更适合：
-
-```text
-数据库任务表 + 定时扫描 + 分片执行 + 幂等处理
-```
-
-### 大量延迟消息有风险
-
-插件需要存储还没到期的延迟消息。
-
-如果你堆了大量延迟消息，会带来：
-
-- 内存和磁盘压力。
-- 节点重启恢复压力。
-- 插件内部调度压力。
-- 集群节点丢失导致消息风险。
-
-所以它不是“延迟任务数据库”。
-
-### 禁用插件会丢未投递延迟消息
-
-官方仓库明确提醒：
-
-```text
-禁用插件会导致尚未投递的延迟消息丢失。
-```
-
-所以升级、禁用、迁移前要先确认延迟消息是否已经清空，或者有业务补偿方案。
-
-### `mandatory` 语义不可靠
-
-普通 exchange 发送时，如果消息无法路由，可以配合 `mandatory` 和 return callback 感知。
-
-但延迟消息是在未来某个时间点再路由。
-
-到那个时间点：
-
-- 原始连接可能已经不存在。
-- 队列或 binding 可能已经变化。
-- return callback 不一定还能按普通方式工作。
-
-所以延迟插件不适合依赖 `mandatory` 做未来路由保障。
-
-## 和业务设计的关系
-
-延迟插件只是触发器。
-
-业务规则必须自己兜住。
-
-订单超时关闭里仍然要有：
-
-```text
-pay_expire_time:
-    判断用户能不能支付。
-
-close_deadline_time:
-    判断系统能不能关闭。
-
-status 条件更新:
-    防止重复取消、重复恢复库存。
-
-消费幂等:
-    防止消息重复投递。
-
-兜底扫描:
-    防止 MQ 或插件异常。
-```
-
-不要写成：
-
-```text
-消息到了，所以订单一定可以取消。
-```
-
-而要写成：
-
-```text
-消息到了，只代表该检查这个订单是否应该取消。
-```
-
-这和 TTL + DLX 方案完全一样。
-
-## 选型建议
-
-### 可以使用
-
-可以考虑延迟插件的情况：
-
-- 学习 RabbitMQ 延迟消息机制。
-- 老项目已经依赖该插件，需要维护。
-- 延迟时间按消息动态变化。
-- 延迟时间较短。
-- 延迟消息量可控。
-- 有兜底扫描和业务幂等。
-
-### 谨慎使用
-
-谨慎使用的情况：
-
-- 新项目核心链路。
-- 延迟消息数量很大。
-- 任务要延迟很多天。
-- 系统对消息丢失非常敏感。
-- RabbitMQ 版本升级频繁。
-- 部署环境是云厂商托管 RabbitMQ，不一定支持安装插件。
-
-### 我的默认选择
-
-如果是 FlashMart 这种学习电商项目：
-
-```text
-第一版：TTL + DLX
-第二版：补 outbox 和兜底扫描
-第三版：如果确实需要动态延迟，再了解延迟插件
-```
-
-原因：
-
-```text
-TTL + DLX 更通用。
-插件有维护和版本风险。
-订单超时关闭不一定需要动态延迟。
-```
-
-## 常见坑
-
-### 只声明普通 direct exchange
-
-错误：
-
-```java
-new DirectExchange("order.delayed.exchange")
-```
-
-这只是普通 direct exchange。
-
-设置 `x-delay` 也不会生效。
-
-必须声明：
-
-```text
-type = x-delayed-message
-x-delayed-type = direct
-```
-
-### 忘记安装插件
-
-如果没有安装插件，却声明 `x-delayed-message`，RabbitMQ 会声明失败。
-
-常见现象：
-
-```text
-unknown exchange type 'x-delayed-message'
-```
-
-### 延迟交换机和普通交换机同名
-
-RabbitMQ 的 exchange 类型不能随便改。
-
-如果已经存在：
-
-```text
-order.exchange = direct
-```
-
-你再用同名声明：
-
-```text
-order.exchange = x-delayed-message
-```
-
-会发生参数不一致错误。
-
-解决方式：
-
-- 换一个新的 exchange 名称。
-- 或删除旧 exchange 后重新声明。
-
-生产环境不要直接删，要先确认绑定关系和消息影响。
-
-### 把插件当成精确定时器
-
-RabbitMQ 延迟消息不是精确调度器。
-
-它只能保证大致延迟后投递。
-
-实际消费时间还受这些因素影响：
-
-- Broker 压力。
-- 队列堆积。
-- 消费者并发。
-- 网络抖动。
-- 应用重启。
-
-如果业务要求非常精确的执行时间，需要专门调度系统。
-
-### 消费者没有幂等
-
-延迟到了不代表只会消费一次。
-
-只要使用 MQ，就要默认：
-
-```text
-消息可能重复。
-消费者可能重启。
-ack 可能失败。
-```
-
-所以消费端仍然要做幂等。
-
-## 最小落地模板
-
-```text
-1. 确认 RabbitMQ 版本。
-2. 下载匹配版本插件 .ez。
-3. 复制到 plugins 目录。
-4. rabbitmq-plugins enable rabbitmq_delayed_message_exchange。
-5. 声明 x-delayed-message exchange。
-6. 设置 x-delayed-type = direct / topic。
-7. 发送消息时设置 x-delay。
-8. 消费者监听最终业务队列。
-9. 消费端做幂等。
-10. 保留兜底扫描或补偿机制。
-```
-
-## 参考
-
-- [RabbitMQ Delayed Message Plugin](https://github.com/rabbitmq/rabbitmq-delayed-message-exchange)
-- [Spring AMQP Delayed Message Exchange](https://docs.spring.io/spring-amqp/reference/amqp/delayed-message-exchange.html)
-- [RabbitMQ Scheduling Messages with RabbitMQ](https://www.rabbitmq.com/blog/2015/04/16/scheduling-messages-with-rabbitmq)
+**高频踩坑速查**：
+- 启动报 `unknown exchange type 'x-delayed-message'`：未安装插件、版本不匹配，或忘了执行 `rabbitmq-plugins enable` 并重启节点。
+- 启动报参数冲突：RabbitMQ 不允许把已存在的同名 `direct` 交换机原地改成 `x-delayed-message`，必须换新名称或确认无业务影响后删旧重建。

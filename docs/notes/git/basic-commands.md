@@ -3,739 +3,209 @@ title: Git 基础命令
 sidebarTitle: 基础命令
 ---
 
-# Git 基础命令
+# Git 高频命令工作台
 
-> Git 基础命令要按场景记：看状态、看差异、暂存提交、撤销修改、管理分支、同步远端、临时保存。
+Git 命令如果按字母表死背，过两天就忘，还特别容易在关键时刻敲错撤销命令把代码搞丢。更稳的记法是按**开发场景**和**风险等级**分组：先看现场，再看差异，再精准暂存与提交，需要撤销或切分支时先确认改动落在哪一层再动手。
 
-## 命令地图
+## 全景速查表
 
-| 场景 | 常用命令 |
-| --- | --- |
-| 看状态 | `git status --short --branch` |
-| 看差异 | `git diff`、`git diff --cached` |
-| 暂存 | `git add`、`git add -p` |
-| 提交 | `git commit -m` |
-| 看历史 | `git log --oneline --decorate --graph` |
-| 撤销工作区修改 | `git restore 文件` |
-| 取消暂存 | `git restore --staged 文件` |
-| 切分支 | `git switch 分支` |
-| 新建分支 | `git switch -c 分支` |
-| 合并分支 | `git merge 分支` |
-| 拉远端信息 | `git fetch origin` |
-| 更新本地分支 | `git pull --ff-only origin main` |
-| 推送 | `git push origin 分支` |
-| 临时保存 | `git stash push -m` |
+| 场景 | 首选命令 | 备选 / 进阶 | 风险等级 |
+| :--- | :--- | :--- | :---: |
+| 看现场状态 | `git status --short --branch` | `git status` | 安全只读 |
+| 看差异 | `git diff` / `git diff --cached` | `git diff main...feat/xxx` | 安全只读 |
+| 暂存改动 | `git add 文件` / `git add -p` | `git add .` / `git add -u` | 修改暂存区 |
+| 提交历史 | `git commit -m "说明"` | `git commit --amend` | 写入对象库 |
+| 看历史与某次提交 | `git log --oneline --decorate --graph --all` | `git show --name-status <id>` | 安全只读 |
+| 撤销工作区 / 暂存区 | `git restore --staged 文件` | `git restore 文件` / `git clean -nd` | 中~高危 |
+| 回退提交 | `git reset --soft HEAD~1` | `--mixed` / `--hard` + `reflog` | 中~高危 |
+| 管理分支 | `git switch -c 分支` / `git switch 分支` | `git branch -d` / `-D` | 安全~高危 |
+| 合并分支 | `git merge --no-ff 分支 -m "说明"` | `git merge --abort` | 写入对象库 |
+| 同步远端 | `git fetch origin` / `git pull --ff-only origin main` | `git push origin 分支` | 影响远端 |
+| 临时封存 | `git stash push -m "说明"` | `git stash pop` / `apply` | 临时栈 |
+| 版本标签 | `git tag -a v1.0.0 -m "说明"` | `git push origin v1.0.0` | 标记版本 |
 
-## 看状态
+## 1. 观察现场：`status`、`diff`、`log`、`show`
 
-最常用：
+动手改历史或切分支之前，先用只读命令把当前状态看清楚。
 
-```bash
-git status --short --branch
-```
+### `git status --short --branch` 两列状态码速读
 
-示例：
+最常用的紧凑写法是 `git status --short --branch`（想看完整中文/英文操作提示时跑 `git status`）：
 
 ```text
-## main...origin/main
+## main...origin/main [ahead 1]
  M docs/notes/git/index.md
 ?? docs/notes/git/basic-commands.md
 ```
 
-含义：
+首行 `## main...origin/main` 显示当前分支、远端跟踪关系以及领先/落后提交数；下方每行最前面是**两列状态码 `XY`**——左列 `X` 是**暂存区相对 HEAD** 的状态，右列 `Y` 是**工作区相对暂存区**的状态：
 
-| 标记 | 含义 |
-| --- | --- |
-| `M` | 文件被修改 |
-| `A` | 新增文件已暂存 |
-| `D` | 文件被删除 |
-| `??` | 未跟踪文件 |
-| `## main...origin/main` | 当前本地分支和远端跟踪关系 |
+| 状态码 | 含义 |
+| :---: | :--- |
+| ` M` | 仅工作区修改，尚未 `git add` |
+| `M ` | 修改已放进暂存区 |
+| `MM` | 暂存之后又在工作区继续修改了同一文件 |
+| `A ` | 新增文件已暂存 |
+| `D ` / ` D` | 文件已删除（暂存区 / 工作区） |
+| `R ` | 文件已重命名 |
+| `UU` | 合并冲突中（双方修改了同一处） |
+| `??` | 未跟踪的新文件 |
 
-普通版：
-
-```bash
-git status
-```
-
-适合看详细提示。
-
-短版：
+### `git diff` 的五种视角
 
 ```bash
-git status --short
+git diff                                # 1. 工作区 vs 暂存区（还没 git add 的改动）
+git diff --cached                       # 2. 暂存区 vs HEAD（下一次 commit 真正要提交的内容，等价 --staged）
+git diff HEAD                           # 3. 工作区 vs HEAD（已暂存 + 未暂存的全部未提交改动）
+git diff abc123 def456                  # 4. 任意两个提交之间的差异（后面均可跟具体文件路径）
+git diff main...feat/story-elements-ai  # 5. 功能分支相对它和 main 共同祖先的全部改动（合并前审阅必用）
 ```
 
-适合快速扫一眼。
+配合 `--stat` 可以只看改动文件和增删行数统计，配合 `--word-diff` 适合核对文档段落里的细微文字改动。
 
-## 看差异
-
-### 看工作区改动
+### `git log` 与 `git show` 历史溯源
 
 ```bash
-git diff
+git log --oneline --decorate -n 8                      # 简洁看最近 8 条提交和分支指针
+git log --oneline --decorate --graph --all -n 30       # 图形化看全部分支分叉与合并拓扑
+git log --oneline --follow -- docs/notes/git/index.md  # 追踪单个文件历史（--follow 可跨重命名追踪）
+git log -S "DefaultPawnClass" --oneline                # 考古神器（Pickaxe）：查哪次提交增删了某个关键字
+git show abc123                                        # 查看某次提交的完整元信息与 diff
+git show --name-status abc123                          # 只看这次提交增删改了哪些文件
 ```
 
-含义：
+## 2. 精准暂存与规范提交
 
-```text
-看工作区里还没暂存的改动。
+- **按需暂存**：`git add file1 file2` 只暂存指定文件；`git add -u` 只暂存已被跟踪文件的修改和删除（不误加新产生的临时文件）；`git add .` 会把当前目录下新增、修改、删除全部放进暂存区，用完务必跑 `git diff --cached` 复核一遍，确认没有无关文件和敏感密钥。
+- **按代码块交互暂存（`git add -p`）**：同一个文件里顺手改了功能 A 和格式化 B，想拆成两次干净的提交时，`git add -p` 会逐个代码块（hunk）问你要不要暂存：`y` 暂存、`n` 跳过、`s` 继续拆分成更小的块、`e` 手动编辑补丁、`q` 退出。
+- **写出有信息量的提交说明**：`git commit -m "新增 Git 基础命令笔记"` 要写清“做了什么、为什么做”，别写 `update`、`fix`、`改一下`。
+- **修补刚做的上一次提交（`git commit --amend`）**：刚提交完发现漏了一个文件或写错了说明，且**还没推送远端**时，先把漏掉的文件 `git add` 进来，再执行 `git commit --amend`（不想改提交说明就加 `--no-edit`）。
+
+::: warning 为什么已推送的提交不要随便 `--amend`？
+commit 的 SHA-1 哈希是由根 `tree`、父提交哈希、作者时间戳和提交说明共同算出来的。`--amend` 并不是原地编辑旧提交，而是**生成了一个全新 SHA-1 的 commit 替代旧 commit**。一旦已经推送到共享分支，再 `--amend` 就会导致本地和远端历史分叉。
+:::
+
+## 3. 撤销修改与回退历史：先看改动在哪一层
+
+撤销最怕误伤，动手前先分清楚改动在**工作区**、**暂存区**还是**已经 commit**。
+
+### 工作区与暂存区撤销
+
+| 目标 | 命令 | 安全性 | 底层发生了什么 |
+| :--- | :--- | :---: | :--- |
+| 取消暂存（保留工作区代码） | `git restore --staged 文件名` | 安全 | 把 `.git/index` 中该文件恢复成 `HEAD` 版本，工作区不动 |
+| 丢弃单文件未暂存修改 | `git restore 文件名` | 不可逆 | 用 `.git/index` 覆盖工作区文件，改动直接消失（先跑 `git diff 文件名` 确认） |
+| 丢弃当前目录全部修改 | `git restore .` | 高危 | 覆盖当前目录下所有已跟踪文件，不要随手敲 |
+| 从历史提交恢复某文件 | `git restore --source=HEAD~1 文件名` | 可控 | 直接把某个历史版本的文件拷回工作区 |
+| 清理未跟踪文件与目录 | `git clean -nd` → `git clean -fd` | 高危 | 先用 `-n`（dry-run）预览会被删的 `??` 文件，确认无误再换 `-f` |
+
+### `git reset` 三档影响范围与 `reflog` 救命
+
+`git reset` 的核心动作是**移动当前分支指针**（比如回退到 `HEAD~1`），三个参数决定暂存区和工作区要不要跟着重置：
+
+| 模式 | 命令 | 移动分支指针 | 重置暂存区 (`.git/index`) | 重置工作区 | 适用场景 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `--soft` | `git reset --soft HEAD~1` | 是 | 否（改动留在暂存区） | 否 | 刚提交完想重写说明，或把多次琐碎提交压成一次 |
+| `--mixed`（默认） | `git reset HEAD~1` | 是 | 是（暂存区清空） | 否（改动留在工作区） | 撤销提交后重新挑选哪些文件该 `git add` |
+| `--hard` | `git reset --hard HEAD~1` | 是 | 是 | 是（彻底丢弃） | 彻底放弃本地未推送的提交和改动；**严禁在公共 `main` 用完强推** |
+
+::: tip 不小心 `git reset --hard` 丢了已经提交的 commit 怎么救？
+只要改动曾经 `git commit` 过，那个 commit 对象在本地 `.git/objects` 里通常还会保留至少 30~90 天（直到 GC 过期）。执行 `git reflog` 找到回退前的 commit 哈希（例如 `a1b2c3d`），再执行 `git reset --hard a1b2c3d` 或 `git switch -c rescue a1b2c3d` 就能完整捞回来。**注意：从未 `commit` 过的工作区未暂存改动不在 reflog 里，丢了就真丢了。**
+:::
+
+## 4. 分支、合并、Stash、Tag 与配置
+
+::: code-group
+```bash [分支管理]
+git branch                      # 查看所有本地分支
+git branch -a                   # 查看本地 + 远端跟踪分支
+git branch --show-current       # 只打印当前分支名
+git switch -c feat/login        # 新建并切换到功能分支（旧命令：git checkout -b）
+git switch main                 # 切换已有分支（旧命令：git checkout）
+git branch -d feat/login        # 安全删除（会检查是否已合并进当前分支）
+git branch -D feat/login        # 强制删除（未合并也删，慎用）
 ```
 
-### 看暂存区改动
-
-```bash
-git diff --cached
-```
-
-含义：
-
-```text
-看下一次 commit 准备提交什么。
-```
-
-### 看某个文件
-
-```bash
-git diff docs/notes/git/index.md
-git diff --cached docs/notes/git/index.md
-```
-
-### 看两个提交差异
-
-```bash
-git diff abc123 def456
-```
-
-### 合并前看分支差异
-
-```bash
-git diff main...feat/story-elements-ai
-```
-
-含义：
-
-```text
-看功能分支相对它和 main 的共同祖先改了什么。
-```
-
-## 暂存改动
-
-### 暂存单个文件
-
-```bash
-git add docs/notes/git/basic-commands.md
-```
-
-### 暂存多个文件
-
-```bash
-git add file1 file2 file3
-```
-
-### 暂存当前目录全部改动
-
-```bash
-git add .
-```
-
-注意：
-
-```text
-git add . 会把当前目录下新增、修改、删除都放进暂存区。
-```
-
-提交前一定看：
-
-```bash
-git diff --cached
-```
-
-### 交互式暂存
-
-```bash
-git add -p
-```
-
-适合这种情况：
-
-```text
-一个文件里有两处修改。
-一处属于功能 A。
-一处属于功能 B。
-你只想提交功能 A。
-```
-
-`git add -p` 可以按块选择是否暂存。
-
-## 提交改动
-
-### 普通提交
-
-```bash
-git commit -m "新增 Git 基础命令笔记"
-```
-
-提交说明建议写清楚：
-
-```text
-这次提交做了什么。
-为什么做。
-```
-
-不要写：
-
-```text
-update
-fix
-改一下
-```
-
-### 提交前检查
-
-```bash
-git status --short
-git diff --cached
-```
-
-要确认：
-
-```text
-暂存区只有这次想提交的内容。
-没有无关文件。
-没有敏感信息。
-```
-
-### 修改上一次提交
-
-```bash
-git commit --amend
-```
-
-适合：
-
-- 刚提交完发现漏了一个文件。
-- 提交说明写错了。
-- 提交还没推送远端。
-
-如果提交已经推送，`amend` 会改提交 ID。
-
-团队协作时不要随便 amend 已推送提交。
-
-## 看历史
-
-### 简洁历史
-
-```bash
-git log --oneline --decorate -n 8
-```
-
-### 图形历史
-
-```bash
-git log --oneline --decorate --graph --all -n 30
-```
-
-### 看某个文件历史
-
-```bash
-git log --oneline -- docs/notes/git/index.md
-```
-
-### 看某次提交内容
-
-```bash
-git show abc123
-```
-
-只看文件列表：
-
-```bash
-git show --name-status abc123
-```
-
-## 撤销修改
-
-撤销命令最容易误伤，先分清楚改动在哪里。
-
-```text
-工作区：
-    文件改了，但还没 git add。
-
-暂存区：
-    已经 git add，但还没 commit。
-
-本地提交：
-    已经 commit。
-```
-
-### 撤销工作区单个文件
-
-```bash
-git restore 文件名
-```
-
-含义：
-
-```text
-丢弃这个文件在工作区里的未暂存修改。
-```
-
-危险点：
-
-```text
-这个修改会消失。
-```
-
-执行前先看：
-
-```bash
-git diff 文件名
-```
-
-### 取消暂存
-
-```bash
-git restore --staged 文件名
-```
-
-含义：
-
-```text
-把文件从暂存区拿出来。
-文件内容还保留在工作区。
-```
-
-这个相对安全。
-
-### 撤销所有工作区修改
-
-```bash
-git restore .
-```
-
-这会丢弃当前目录下所有未暂存修改。
-
-不要随手用。
-
-先看：
-
-```bash
-git status --short
-git diff
-```
-
-### 删除未跟踪文件
-
-查看会删除什么：
-
-```bash
-git clean -nd
-```
-
-真正删除：
-
-```bash
-git clean -fd
-```
-
-这个会删除未跟踪文件。
-
-比如：
-
-```text
-?? temp.txt
-?? dist/
-```
-
-执行前一定先用 `-n` 预览。
-
-## reset 的基础理解
-
-`reset` 会移动当前分支指针，也可能影响暂存区和工作区。
-
-初学阶段先记三个：
-
-### `--soft`
-
-```bash
-git reset --soft HEAD~1
-```
-
-含义：
-
-```text
-撤销最近一次 commit。
-改动保留在暂存区。
-```
-
-适合：
-
-```text
-刚提交完，想重新组织提交。
-```
-
-### `--mixed`
-
-```bash
-git reset HEAD~1
-```
-
-默认就是 mixed。
-
-含义：
-
-```text
-撤销最近一次 commit。
-改动保留在工作区。
-暂存区清空。
-```
-
-### `--hard`
-
-```bash
-git reset --hard HEAD~1
-```
-
-含义：
-
-```text
-撤销提交。
-同时丢弃工作区和暂存区改动。
-```
-
-危险。
-
-如果已经推送到远端，尤其是 `main`，不要随便 `reset --hard` 后强推。
-
-## 分支命令
-
-### 查看分支
-
-```bash
-git branch
-git branch -a
-```
-
-### 查看当前分支
-
-```bash
-git branch --show-current
-```
-
-### 新建并切换
-
-```bash
-git switch -c feat/login
-```
-
-### 切换已有分支
-
-```bash
+```bash [合并与冲突处理]
 git switch main
-```
-
-旧命令：
-
-```bash
-git checkout main
-git checkout -b feat/login
-```
-
-现在更推荐用 `switch` 表达“切分支”。
-
-### 删除本地分支
-
-```bash
-git branch -d feat/login
-```
-
-`-d` 会检查分支是否已合并。
-
-如果强制删除：
-
-```bash
-git branch -D feat/login
-```
-
-要谨慎。
-
-## 合并命令
-
-### 合并功能分支
-
-```bash
-git checkout main
 git pull --ff-only origin main
 git merge --no-ff feat/login -m "合并登录功能"
-```
 
-这里的 `--no-ff` 会保留一个 merge commit。
-
-适合功能分支合并。
-
-### 合并时出现冲突
-
-Git 会提示冲突文件。
-
-流程：
-
-```bash
-git status
-# 手动编辑冲突文件
+# 遇到冲突时，Git 暂停合并并在文件里插入冲突标记：
+# <<<<<<< HEAD
+# 当前分支内容
+# =======
+# 被合并分支内容
+# >>>>>>> feat/login
+git status                      # 查看 both modified 冲突文件清单
+# 理解两边业务语义后保留正确代码并删掉全部标记，不要只删标记不看逻辑
 git add 冲突文件
-git commit
+git commit                      # 完成合并提交（若想放弃本次合并则执行 git merge --abort）
+
+# 推荐开启 zdiff3 冲突样式，冲突块里会多出一段“共同祖先原始内容”，判断改动意图轻松很多：
+git config --global merge.conflictStyle zdiff3
 ```
 
-冲突区域大概长这样：
-
-```text
-[当前分支内容开始]
-当前分支内容
-[冲突分隔线]
-被合并分支内容
-[被合并分支 feat/login 结束]
-```
-
-解决冲突时不要只删除标记。
-
-要理解两边代码，然后留下正确结果。
-
-## 远端同步命令
-
-### 查看远端
-
-```bash
-git remote -v
-```
-
-### 拉取远端引用
-
-```bash
-git fetch origin
-```
-
-`fetch` 不会改工作区。
-
-### 更新 main
-
-```bash
-git checkout main
-git pull --ff-only origin main
-```
-
-### 推送当前分支
-
-```bash
-git push origin 当前分支名
-```
-
-比如：
-
-```bash
-git push origin feat/login
-```
-
-### 推送 main
-
-```bash
-git push origin main
-```
-
-推 main 前要确认：
-
-```bash
-git branch --show-current
-git status --short --branch
-```
-
-## stash 临时保存
-
-`stash` 适合临时把工作区改动收起来。
-
-比如你正在改功能，突然要切分支修 bug。
-
-保存：
-
-```bash
+```bash [Stash 临时封存]
+# 写功能写到一半，突然需要切去修线上紧急 bug：
 git stash push -m "临时保存登录页修改"
+git stash push -u -m "连同未跟踪的新文件一起保存"
+git stash list                  # 查看暂存栈列表
+git stash show -p stash@{0}     # 预览某条 stash 里的具体改动
+git stash pop                   # 恢复栈顶改动并从栈中弹出删除
+git stash apply stash@{0}       # 仅恢复到工作区，保留栈记录
+git stash drop stash@{0}        # 手动删除某条 stash
+# 底层原理：stash 会在 refs/stash 下创建一条特殊的 WIP commit（把工作区和暂存区分别存为父节点）。
+# 它适合短时间临时中转，重要改动不要长期只堆在 stash 里。
 ```
 
-查看：
+```bash [Tag 版本标签与配置优先级]
+git tag v1.0.0                          # 轻量标签（类似不会移动的分支指针）
+git tag -a v1.0.0 -m "发布 1.0.0"       # 附注标签（写入独立 tag 对象，含打标人、时间、说明）
+git tag                                 # 列出所有标签
+git push origin v1.0.0                  # 推送单个标签到远端
+git push origin --tags                  # 一次性推送所有本地标签
 
-```bash
-git stash list
-```
-
-恢复：
-
-```bash
-git stash pop
-```
-
-或者只应用不删除 stash：
-
-```bash
-git stash apply stash@{0}
-```
-
-注意：
-
-```text
-stash 不是长期存储。
-重要改动不要长期只放在 stash 里。
-```
-
-## 标签 tag
-
-tag 通常用来标记版本。
-
-创建标签：
-
-```bash
-git tag v1.0.0
-```
-
-推送标签：
-
-```bash
-git push origin v1.0.0
-```
-
-查看标签：
-
-```bash
-git tag
-```
-
-带说明的标签：
-
-```bash
-git tag -a v1.0.0 -m "发布 1.0.0"
-```
-
-## 配置命令
-
-查看配置：
-
-```bash
-git config --list
-```
-
-配置用户名：
-
-```bash
+# Git 配置按 --local（仓库级）> --global（用户级）> --system（系统级）覆盖生效：
+git config --list --show-origin         # 查看全部生效配置及其所在文件路径
 git config --global user.name "你的名字"
-```
-
-配置邮箱：
-
-```bash
 git config --global user.email "你的邮箱"
 ```
+:::
 
-查看某项配置：
+## 5. 完整日常节奏与高危命令护栏
 
-```bash
-git config user.name
-git config user.email
-```
-
-## 常见日常流程
-
-### 开始一天工作
+一套从早到晚可以直接套用的日常节奏：
 
 ```bash
+# 1. 开始工作：同步 main 并切出新功能分支
 git status --short --branch
-git checkout main
+git switch main
 git pull --ff-only origin main
 git switch -c feat/new-feature
-```
 
-### 提交一次改动
-
-```bash
-git status --short
-git diff
-git add 文件
-git diff --cached
+# 2. 开发提交循环
+git status --short && git diff
+git add 文件 && git diff --cached
 git commit -m "实现某某功能"
-```
-
-### 推送功能分支
-
-```bash
 git push origin feat/new-feature
-```
 
-### 合并回 main
-
-```bash
-git checkout main
+# 3. 验收完毕合回 main
+git switch main
 git pull --ff-only origin main
 git merge --no-ff feat/new-feature -m "合并某某功能"
-npm run build
-git diff --check
+npm run build && git diff --check
 git push origin main
 ```
 
-## 危险命令提醒
+### 高危命令检查表
 
-这些命令不是不能用，但要知道后果。
+执行下面这些命令前，先跑 `git status --short --branch` 和 `git log --oneline --decorate -n 8` 看清现场：
 
-| 命令 | 风险 |
-| --- | --- |
-| `git reset --hard` | 丢弃提交之后的工作区和暂存区改动 |
-| `git clean -fd` | 删除未跟踪文件 |
-| `git push --force` | 改写远端历史，可能影响别人 |
-| `git branch -D` | 强制删除本地分支 |
-| `git checkout .` | 旧式丢弃工作区修改，容易误用 |
-
-执行危险命令前先看：
-
-```bash
-git status --short --branch
-git log --oneline --decorate -n 8
-```
-
-能不用 `--force` 就不用。
-
-如果必须强推个人功能分支，优先用：
-
-```bash
-git push --force-with-lease
-```
-
-它比 `--force` 更安全，会检查远端是否被别人更新过。
-
-## 记忆版
-
-```text
-看状态：
-    git status --short --branch
-
-看差异：
-    git diff
-    git diff --cached
-
-提交：
-    git add
-    git commit -m
-
-撤销：
-    git restore
-    git restore --staged
-
-分支：
-    git branch
-    git switch
-    git merge
-
-远端：
-    git fetch
-    git pull --ff-only
-    git push
-
-临时保存：
-    git stash
-```
+| 命令 | 风险点 | 安全替代 / 防护动作 |
+| :--- | :--- | :--- |
+| `git reset --hard` | 清空目标提交之后的所有工作区与暂存区改动 | 先确认改动已提交，或改用 `--soft` / `--mixed` |
+| `git clean -fd` | 直接从磁盘删除未跟踪文件 | 必须先跑 `git clean -nd` 预览清单 |
+| `git branch -D` | 跳过合并校验强删分支引用 | 默认先用 `-d`；误删短期内可靠 `git reflog` 找回 |
+| `git checkout .` | 旧式丢弃工作区修改，容易误用 | 改用语义更清晰的 `git restore <文件>` |
+| `git push --force` | 粗暴改写远端历史，可能直接冲掉同事刚推的提交 | 公共 `main` 严禁强推；个人功能分支 rebase 后改用 `git push --force-with-lease`（带远端引用乐观锁校验，一旦有人更新过远端就会拒绝覆盖） |

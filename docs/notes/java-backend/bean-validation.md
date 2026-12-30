@@ -5,11 +5,11 @@ sidebarTitle: Bean Validation
 
 # Bean Validation 参数校验
 
-> 参数校验不是“前端已经校验过了”。后端必须在接口入口把非法数据挡住，并返回稳定的错误码。
+前端校验只是为了用户体验，**后端接口入口的校验才是数据安全的真正防线**。如果把判空、长度、正则、数值范围全都手写成一堆 `if-else` 散落在 Controller 和 Service 里，代码会迅速臃肿且错误提示五花八门。Java 生态提供了标准的 Bean Validation 规范（JSR-380 / Jakarta Validation），配合 Spring Boot 的自动装配，只需声明式注解就能在请求进入业务方法前把非法数据拦下来，并返回稳定一致的错误码。
 
-## 依赖
+## 依赖引入与触发原理
 
-Spring Boot 3 / 4 项目通常引：
+在 Spring Boot 3+ 项目中，引入 `spring-boot-starter-validation`（底层默认集成 Hibernate Validator 作为校验引擎，包名已从早期的 `javax.validation` 迁移至 `jakarta.validation`）：
 
 ```xml
 <dependency>
@@ -18,17 +18,7 @@ Spring Boot 3 / 4 项目通常引：
 </dependency>
 ```
 
-常见包名：
-
-```java
-import jakarta.validation.Valid;
-import jakarta.validation.constraints.NotBlank;
-import jakarta.validation.constraints.NotNull;
-```
-
-老项目可能还是 `javax.validation`，新项目优先用 `jakarta.validation`。
-
-## Request DTO 校验
+对于 JSON 请求体，在 Request DTO 字段上声明约束注解，并在 Controller 方法参数前加上 **`@Valid`**（或 Spring 的 `@Validated`）即可触发校验：
 
 ```java
 public record CreateUserRequest(
@@ -43,87 +33,55 @@ public record CreateUserRequest(
     @NotBlank(message = "密码不能为空")
     @Size(min = 8, max = 64, message = "密码长度必须在 8 到 64 位之间")
     String password
-) {
-}
+) {}
 ```
-
-Controller 要加 `@Valid`：
 
 ```java
 @PostMapping("/users")
 public ApiResult<Long> create(@Valid @RequestBody CreateUserRequest request) {
-    Long userId = userService.create(request);
-    return ApiResult.success(userId);
+    return ApiResult.success(userService.create(request));
 }
 ```
 
-如果不加 `@Valid`，字段注解不会自动生效。
+背后的触发机制紧贴着 [Spring MVC 请求链路](/notes/java-backend/spring-mvc-request-flow)：当 `RequestResponseBodyMethodProcessor` 用 Jackson 把 JSON 反序列化成 `CreateUserRequest` 实例后，会检查参数上是否存在 `@Valid` 或 `@Validated` 注解；若存在，便调用 `WebDataBinder.validate()` 委托 `LocalValidatorFactoryBean` 执行字段校验，一旦有违规项，直接抛出 **`MethodArgumentNotValidException`**，根本不会进入 Controller 方法体。如果忘了在参数前加 `@Valid`，DTO 上写再多注解也不会自动生效。
 
-## 常用约束
+## 常用内置约束注解与细微差别
 
-| 注解 | 用途 | 注意 |
+实际写 DTO 时，最容易混淆的是 `@NotNull`、`@NotEmpty` 和 `@NotBlank` 三兄弟，以及 `@Size` 对 `null` 的默认放行行为：
+
+| 注解 | 校验规则 | 常见注意点 |
 | --- | --- | --- |
-| `@NotNull` | 不能为 `null` | 字符串空串也能通过 |
-| `@NotBlank` | 字符串非空且非空白 | 只用于字符串 |
-| `@NotEmpty` | 集合、数组、字符串非空 | 字符串空白能通过 |
-| `@Size` | 长度或集合大小 | 不判断是否为 null |
-| `@Min` / `@Max` | 数值范围 | 常用于整数 |
-| `@DecimalMin` / `@DecimalMax` | 小数范围 | 常用于金额 |
-| `@Pattern` | 正则 | 正则不要写得过度复杂 |
-| `@Email` | 邮箱 | 只做基础格式判断 |
-| `@Positive` | 必须大于 0 | ID、数量常用 |
-| `@Future` / `@Past` | 时间约束 | 注意时区和业务语义 |
+| `@NotNull` | 值不能为 `null` | 空字符串 `""` 和全空格 `"   "` 都能通过 |
+| `@NotEmpty` | 集合、数组、字符串不能为 `null` 且长度大于 0 | 纯空格字符串 `"   "` 依然能通过 |
+| `@NotBlank` | 仅用于 `CharSequence`，去除首尾空白后长度必须大于 0 | 字符串必填校验的首选 |
+| `@Size(min, max)` | 字符串长度或集合/数组大小在闭区间内 | **值为 `null` 时默认放行**，必填需叠加 `@NotNull`/`@NotEmpty` |
+| `@Min` / `@Max` | 整数数值上下界 | 常用于分页 `pageNo`（`>=1`）、`pageSize`（`1~100`） |
+| `@DecimalMin` / `@DecimalMax` | 精确小数边界 | 常用于 `BigDecimal` 金额、折扣比例 |
+| `@Positive` / `@PositiveOrZero` | 必须严格大于 0 / 大于等于 0 | 主键 ID、购买数量常用 |
+| `@Pattern(regexp)` | 正则表达式匹配 | 避免写回溯复杂度过高的正则引发 ReDoS |
+| `@Email` | 基础邮箱格式校验 | 仅做通用语法校验，发信可达性需业务验证 |
+| `@Future` / `@Past` | 时间必须在当前时刻之后 / 之前 | 留意服务器与业务时区对齐 |
 
-组合使用：
+## 嵌套对象、Query/Path 参数与分组校验
 
-```java
-public record PageRequest(
-    @NotNull(message = "页码不能为空")
-    @Min(value = 1, message = "页码必须从 1 开始")
-    Integer pageNo,
+### 嵌套对象与集合元素递归校验
 
-    @NotNull(message = "每页条数不能为空")
-    @Min(value = 1, message = "每页条数不能小于 1")
-    @Max(value = 100, message = "每页条数不能超过 100")
-    Integer pageSize
-) {
-}
-```
-
-## 嵌套对象校验
-
-嵌套对象要在字段上加 `@Valid`：
+当请求体包含子对象或集合元素时，**外层 `@Valid` 不会自动递归校验内部属性**，必须在嵌套字段和泛型参数位置显式标注 `@Valid`：
 
 ```java
 public record CreateOrderRequest(
     @NotEmpty(message = "订单商品不能为空")
     List<@Valid OrderItemRequest> items,
 
+    @NotNull(message = "收货地址不能为空")
     @Valid
     AddressRequest address
-) {
-}
+) {}
 ```
 
-子对象：
+### Query 与 Path 参数校验
 
-```java
-public record OrderItemRequest(
-    @NotNull(message = "skuId 不能为空")
-    Long skuId,
-
-    @NotNull(message = "购买数量不能为空")
-    @Min(value = 1, message = "购买数量必须大于 0")
-    Integer count
-) {
-}
-```
-
-没有 `@Valid` 时，外层对象能校验，里面的字段不会递归校验。
-
-## Query 参数校验
-
-如果是 `@RequestParam` 或 `@PathVariable`：
+对于直接平铺在方法签名上的 `@RequestParam` 和 `@PathVariable`，需要在 Controller 类上标注 `@Validated`：
 
 ```java
 @RestController
@@ -139,79 +97,27 @@ public class ProductController {
 }
 ```
 
-注意版本差异：
+需要注意不同 Spring 版本的底层差异：传统基于类级 `@Validated` 走的是 Spring AOP 的 `MethodValidationPostProcessor` 代理拦截，校验失败抛出的是 **`ConstraintViolationException`**；而 Spring Framework 6.1+（Spring Boot 3.2+）在 MVC 层内置了原生方法参数校验支持，可能会直接抛出 `HandlerMethodValidationException`。因此全局异常处理器要结合当前项目的 Spring Boot 版本做好对应捕获与自测验证。
 
-- Spring MVC 对方法参数校验支持在新版本里更完整。
-- Controller 类级别 `@Validated` 在不同版本行为有差异。
-- 项目里要以当前 Spring Boot / Spring Framework 版本实际行为为准。
+### 分组校验的适用边界
 
-简单做法：请求体用 `@Valid @RequestBody`，query/path 参数在 Controller 入口或 Service 里再做显式校验。
-
-## 分组校验
-
-新增和更新的校验规则可能不同。
-
-定义分组：
-
-```java
-public interface CreateGroup {
-}
-
-public interface UpdateGroup {
-}
-```
-
-DTO：
-
-```java
-public record ProductRequest(
-    @NotNull(groups = UpdateGroup.class, message = "商品 ID 不能为空")
-    Long id,
-
-    @NotBlank(groups = {CreateGroup.class, UpdateGroup.class}, message = "商品名称不能为空")
-    String name
-) {
-}
-```
-
-Controller：
-
-```java
-@PostMapping
-public ApiResult<Long> create(@Validated(CreateGroup.class) @RequestBody ProductRequest request) {
-    return ApiResult.success(productService.create(request));
-}
-
-@PutMapping
-public ApiResult<Void> update(@Validated(UpdateGroup.class) @RequestBody ProductRequest request) {
-    productService.update(request);
-    return ApiResult.success();
-}
-```
-
-分组不要滥用。规则太复杂时，拆成 `CreateProductRequest` 和 `UpdateProductRequest` 更清楚。
+如果新增和修改共用了同一个 DTO（例如更新时 `id` 必填、新增时不需要），可以定义两个空标记接口 `CreateGroup` 和 `UpdateGroup`，在字段注解上写 `groups = UpdateGroup.class`，并在 Controller 上改用支持分组的 Spring `@Validated(UpdateGroup.class)`（标准 `@Valid` 不支持指定分组）。但**千万不要滥用分组校验**——一旦同一个 DTO 上挂了三四个分组、字段互斥规则错综复杂，可读性会直线下降；拆分成独立的 `CreateProductRequest` 和 `UpdateProductRequest` 往往清晰十倍。
 
 ## 自定义校验注解
 
-比如校验枚举值：
+遇到内置注解覆盖不到的通用格式约束（比如校验字符串是否属于指定枚举类的合法枚举值），可以通过 `@Constraint` 搭配 `ConstraintValidator` 扩展：
 
 ```java
 @Target({ElementType.FIELD, ElementType.PARAMETER})
 @Retention(RetentionPolicy.RUNTIME)
 @Constraint(validatedBy = EnumValueValidator.class)
 public @interface EnumValue {
-
     Class<? extends Enum<?>> enumClass();
-
     String message() default "枚举值不合法";
-
     Class<?>[] groups() default {};
-
     Class<? extends Payload>[] payload() default {};
 }
 ```
-
-校验器：
 
 ```java
 public class EnumValueValidator implements ConstraintValidator<EnumValue, String> {
@@ -227,43 +133,26 @@ public class EnumValueValidator implements ConstraintValidator<EnumValue, String
 
     @Override
     public boolean isValid(String value, ConstraintValidatorContext context) {
+        // 遵循 Bean Validation 惯例：null 放行，是否允许为空交由 @NotBlank 独立控制
         return value == null || values.contains(value);
     }
 }
 ```
 
-使用：
+按照规范，`message`、`groups`、`payload` 三个属性是自定义约束注解的必选项，缺一不可。
 
-```java
-public record UpdateOrderStatusRequest(
-    @EnumValue(enumClass = OrderStatus.class, message = "订单状态不合法")
-    String status
-) {
-}
-```
+## 全局异常收口与业务校验边界
 
-这里允许 `null`，是否必填交给 `@NotBlank`。
-
-## 全局异常处理
-
-请求体字段校验失败常见是 `MethodArgumentNotValidException`：
+校验失败抛出的异常，统一在 `@RestControllerAdvice` 中转换为稳定的错误码结构（详见 [统一异常与错误码](/notes/java-backend/exception-error-code)）：
 
 ```java
 @ExceptionHandler(MethodArgumentNotValidException.class)
 public ApiResult<Void> handleMethodArgumentNotValid(MethodArgumentNotValidException ex) {
-    FieldError fieldError = ex.getBindingResult().getFieldErrors().stream()
-        .findFirst()
-        .orElse(null);
-
+    FieldError fieldError = ex.getBindingResult().getFieldErrors().stream().findFirst().orElse(null);
     String message = fieldError == null ? "参数错误" : fieldError.getDefaultMessage();
-    String field = fieldError == null ? null : fieldError.getField();
-    return ApiResult.fail(ErrorCode.PARAM_INVALID, message, field);
+    return ApiResult.fail(ErrorCode.PARAM_INVALID, message);
 }
-```
 
-方法参数校验失败常见是 `ConstraintViolationException`：
-
-```java
 @ExceptionHandler(ConstraintViolationException.class)
 public ApiResult<Void> handleConstraintViolation(ConstraintViolationException ex) {
     String message = ex.getConstraintViolations().stream()
@@ -274,61 +163,4 @@ public ApiResult<Void> handleConstraintViolation(ConstraintViolationException ex
 }
 ```
 
-返回给前端要稳定：
-
-```json
-{
-  "code": "PARAM_INVALID",
-  "message": "手机号格式不正确",
-  "data": null
-}
-```
-
-## 校验和业务规则的边界
-
-参数校验解决格式问题：
-
-```text
-手机号格式对不对
-数量是不是大于 0
-页大小是不是超过 100
-商品 ID 是否为空
-```
-
-业务校验解决业务状态：
-
-```text
-商品是否上架
-库存是否足够
-用户是否被禁用
-优惠券是否已经领取
-订单是否属于当前用户
-```
-
-业务规则不要硬塞进注解里。它们通常需要查库、查 Redis、看上下文，更适合放 Service 或 Validator 组件。
-
-```java
-public void validateCanPay(OrderDO order, Long userId) {
-    if (!Objects.equals(order.getUserId(), userId)) {
-        throw new BizException(ErrorCode.ORDER_NOT_FOUND);
-    }
-    if (!OrderStatus.WAIT_PAY.name().equals(order.getStatus())) {
-        throw new BizException(ErrorCode.ORDER_STATUS_INVALID);
-    }
-}
-```
-
-## 去空话检查
-
-- [ ] `@RequestBody` DTO 上加了 `@Valid` 或 `@Validated`。
-- [ ] 嵌套对象字段加了 `@Valid`。
-- [ ] query/path 参数校验在当前 Spring 版本下真的生效。
-- [ ] 全局异常处理能返回统一错误码。
-- [ ] 参数格式校验和业务规则校验分开。
-- [ ] 分组校验没有让一个 DTO 变得难懂。
-
-## 参考
-
-- [Spring Boot Validation](https://docs.spring.io/spring-boot/reference/io/validation.html)
-- [Spring Framework Bean Validation](https://docs.spring.io/spring-framework/reference/core/validation/beanvalidation.html)
-- [Spring MVC Validation](https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html)
+最后也是最重要的一条架构边界：**Bean Validation 只解决无状态的格式与范围问题，绝不要把有状态的业务规则硬塞进校验注解里**。手机号格式对不对、购买数量是不是大于 0、每页条数是不是超过 100，这些只看入参本身就能判定的规则放 DTO 注解；而商品是否上架、库存够不够、优惠券有没有被领过、订单是不是属于当前登录用户，这些需要查数据库、查 Redis 或结合登录态判断的业务规则，老老实实放到 Service 或专门的领域 Validator 组件里去校验，并在不满足时抛出明确的业务异常。

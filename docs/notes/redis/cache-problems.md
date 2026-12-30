@@ -3,108 +3,66 @@ title: Redis 缓存异常治理
 sidebarTitle: 缓存异常治理
 ---
 
-# Redis 缓存异常治理
+# Redis 缓存异常治理：穿透、击穿、雪崩、大 Key 与热点 Key
 
-> 缓存不是“查不到就查库”这么简单。真正出问题时，通常是大量请求一起查不到、一起过期、一起回源。
+缓存层在平时风平浪静，一旦出事往往直接把数据库拖垮。理解缓存异常不能停留在背三个名词的定义，必须落到接口代码、TTL 策略、限流降级和运维观测里。
 
-## 三个经典问题
+| 异常类型 | 触发表现 | 核心风险 |
+| :--- | :--- | :--- |
+| **缓存穿透** | Redis 里没有，MySQL 里也没有 | 大量不存在的 ID 绕过缓存反复直打数据库 |
+| **缓存击穿** | 单个极热点 key 过期失效 | 同一毫秒内海量并发同时回源查同一条 DB 记录 |
+| **缓存雪崩** | 大批 key 同时失效，或 Redis 整体宕机不可用 | 全部读流量瞬间涌向数据库，引发级联雪崩 |
+| **大 Key** | 单个 key 对应的 value 体积过大或元素过多 | 网卡打满、序列化慢、同步 `DEL` 阻塞单线程 |
+| **热点 Key** | 某个单 key 承受超高 QPS | Redis Cluster 下打爆单个分片节点 |
 
-| 问题 | 现象 | 核心风险 |
-| --- | --- | --- |
-| 缓存穿透 | Redis 没有，MySQL 也没有 | 不存在的数据反复打 DB |
-| 缓存击穿 | 热点 key 过期 | 大量请求同时回源同一条数据 |
-| 缓存雪崩 | 大量 key 同时过期或 Redis 不可用 | 数据库被整体打垮 |
+## 1. 缓存穿透：挡住根本不存在的数据
 
-这三个问题不是背概念，要能落到接口设计里。
+常见诱因包括恶意脚本扫不存在的 ID、前端传了非法负数/空参数没校验、或者记录被物理删除后缓存没有空值保护。治理按**三道防线**从外往里挡：
 
-## 缓存穿透
+1. **第一道：入口参数校验**（成本最低，直接把 `id == null || id <= 0` 等明显非法请求挡在门外）：
+   ```java
+   public ProductDetailVO getProductDetail(Long productId) {
+       if (productId == null || productId <= 0) {
+           throw new BizException(ErrorCode.INVALID_PARAM);
+       }
+       return productCacheLoader.get(productId);
+   }
+   ```
+2. **第二道：空值缓存（短 TTL + 明确哨兵标记）**：数据库查不到时，也在 Redis 写一个短寿命标记（如 `"__NULL__"`），避免同一个不存在的 ID 反复穿透：
+   ```java
+   private static final String NULL_VALUE = "__NULL__";
 
-穿透常见来源：
+   public ProductDetailVO getProductDetail(Long productId) throws JsonProcessingException {
+       String key = RedisKeys.productDetail(productId);
+       String cached = stringRedisTemplate.opsForValue().get(key);
 
-- 请求不存在的 ID。
-- 恶意扫 ID。
-- 参数非法但没校验。
-- 数据被删除后缓存没有空值保护。
+       if (NULL_VALUE.equals(cached)) {
+           return null;
+       }
+       if (StringUtils.hasText(cached)) {
+           return objectMapper.readValue(cached, ProductDetailVO.class);
+       }
 
-读流程应该先挡非法参数：
+       ProductDO product = productMapper.selectById(productId);
+       if (product == null) {
+           stringRedisTemplate.opsForValue().set(key, NULL_VALUE, Duration.ofMinutes(1));
+           return null;
+       }
 
-```java
-public ProductDetailVO getProductDetail(Long productId) {
-    if (productId == null || productId <= 0) {
-        throw new BizException(ErrorCode.INVALID_PARAM);
-    }
-    return productCacheLoader.get(productId);
-}
-```
+       ProductDetailVO detail = productConverter.toDetail(product);
+       stringRedisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(detail), randomTtl());
+       return detail;
+   }
+   ```
+   注意空值缓存的 TTL 必须短（30 秒~1 分钟），防止该 ID 稍后真的被新建出来却一直被拦截；同时不要把真实空对象和空值标记混为一谈，数据新增/删除时也要顺手清理对应 key。
+3. **第三道：布隆过滤器（Bloom Filter）**：底层由一个长位数组和 $k$ 个哈希函数组成，适合在最外层挡住海量随机扫 ID 的恶意攻击（如 RedisBloom 或 Redisson `RBloomFilter`）。必须清楚它的数学边界：**它判断“不存在”时 100% 绝对不存在，但判断“存在”时有一定误判率**；而且标准布隆过滤器删除元素很麻烦（通常需要定时重建或用 Counting Bloom Filter），所以后面依然需要空值缓存兜底。
 
-空值缓存：
+## 2. 缓存击穿：保住热点 Key 过期那一秒
 
-```java
-private static final String NULL_VALUE = "__NULL__";
+假设商品 `20001` 是全站爆款，key 在 `12:00:00` 过期，`12:00:01` 涌进来 500 个请求，全部未命中、全部直冲 MySQL，瞬间把数据库连接池打满。针对不同业务对实时性的要求，有两套主流解法：
 
-public ProductDetailVO getProductDetail(Long productId) throws JsonProcessingException {
-    String key = RedisKeys.productDetail(productId);
-    String cached = stringRedisTemplate.opsForValue().get(key);
-
-    if (NULL_VALUE.equals(cached)) {
-        return null;
-    }
-    if (StringUtils.hasText(cached)) {
-        return objectMapper.readValue(cached, ProductDetailVO.class);
-    }
-
-    ProductDO product = productMapper.selectById(productId);
-    if (product == null) {
-        stringRedisTemplate.opsForValue().set(key, NULL_VALUE, Duration.ofMinutes(1));
-        return null;
-    }
-
-    ProductDetailVO detail = productConverter.toDetail(product);
-    stringRedisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(detail), randomTtl());
-    return detail;
-}
-```
-
-空值缓存注意：
-
-- TTL 要短。
-- 空值标记要明确。
-- 真实业务空对象不要和空值标记混淆。
-- 删除数据时也要删缓存。
-
-布隆过滤器适合挡明显不存在的 ID：
-
-```text
-请求 productId=20001
-先问 BloomFilter：这个 ID 是否可能存在
-不存在：直接拒绝或返回空
-可能存在：继续查 Redis / MySQL
-```
-
-布隆过滤器的边界：
-
-- 它可能误判“存在”。
-- 它不应该误判“不存在”。
-- 删除数据比较麻烦。
-- 仍然需要空值缓存兜底。
-
-## 缓存击穿
-
-击穿是热点 key 过期后，大量请求同时查 DB。
-
-典型场景：
-
-```text
-商品 20001 是热门商品
-Redis key 在 12:00:00 过期
-12:00:01 进来 500 个请求
-500 个请求都未命中
-500 个请求都去查 MySQL
-```
-
-### 方案一：互斥回源
-
-只有一个线程查 DB 并重建缓存，其他线程等待或短暂重试。
+### 方案一：互斥回源（强一致优先，允许短暂等待）
+只放行**拿到重建锁的那 1 个线程**去查 DB 并刷新缓存，其余线程短暂休眠后重查缓存：
 
 ```java
 public ProductDetailVO getWithMutex(Long productId) throws Exception {
@@ -121,6 +79,7 @@ public ProductDetailVO getWithMutex(Long productId) throws Exception {
 
     if (Boolean.TRUE.equals(locked)) {
         try {
+            // 拿到锁后建议再 double-check 一次缓存，避免前一个线程刚回填完自己又重复查库
             return loadFromDbAndRefresh(productId);
         } finally {
             releaseLock(lockKey, lockValue);
@@ -136,7 +95,7 @@ public ProductDetailVO getWithMutex(Long productId) throws Exception {
 }
 ```
 
-释放锁要校验 value：
+释放锁必须用 Lua 脚本原子校验 value，防止锁超时后误删别人持有的锁（生产环境可直接用 Redisson `RLock`）：
 
 ```lua
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -146,11 +105,8 @@ else
 end
 ```
 
-生产里可以用 Redisson 简化锁逻辑。
-
-### 方案二：逻辑过期
-
-缓存 value 里带过期时间，Redis key 本身不过期或设置较长 TTL。
+### 方案二：逻辑过期（高吞吐优先，允许短暂返回旧值）
+Redis key 本身不设物理过期（或设很长 TTL），而是在 JSON value 里显式包一层 `expireAt` 逻辑过期时间戳：
 
 ```json
 {
@@ -162,40 +118,19 @@ end
 }
 ```
 
-读取流程：
+<NoteFlow :steps="[
+  { title: '查询 Redis', desc: '若根本不存在（未预热），走常规回源查 DB 并写入缓存。' },
+  { title: '校验逻辑时间 expireAt', desc: '未过期则直接返回 data，零锁竞争。' },
+  { title: '已逻辑过期：尝试抢占重建锁', desc: '拿到锁后开启异步线程查 DB 刷新缓存并释放锁；当前请求不阻塞，先直接返回旧 data。' },
+  { title: '未拿到重建锁', desc: '说明已有其他线程正在异步刷新，直接返回旧 data 即可。' }
+]" />
 
-```text
-1. 查 Redis
-2. 没有：查 DB 并写缓存
-3. 有，且逻辑未过期：直接返回
-4. 有，但逻辑已过期：先返回旧数据，再异步刷新
-5. 刷新时只允许一个线程拿到重建锁
-```
+逻辑过期非常适合首页配置、热门商品详情、热榜摘要；但**不适合强实时、绝不允许返回哪怕一秒旧数据的接口**。
 
-适合：
+## 3. 缓存雪崩：两类场景分别治
 
-- 热点商品。
-- 首页配置。
-- 榜单摘要。
-
-不适合：
-
-- 数据必须强实时。
-- 不能返回旧数据的接口。
-
-## 缓存雪崩
-
-雪崩有两类：
-
-### 大量 key 同时过期
-
-常见原因：
-
-- 批量预热时都设置了 10 分钟 TTL。
-- 每天零点生成的 key 同时过期。
-- 活动开始时一批热点 key 同时失效。
-
-处理：
+### 场景 A：大批 Key 在同一时刻集体过期
+常见原因是批量预热脚本全写了固定 10 分钟 TTL，或者零点定时任务统一生成了一批同寿命的 key。核心解法是 **TTL 随机抖动 + 分批预热 + 热点逻辑过期**：
 
 ```java
 private Duration randomTtl() {
@@ -204,140 +139,46 @@ private Duration randomTtl() {
 }
 ```
 
-还可以：
+### 场景 B：Redis 集群整体不可用
+Redis 挂掉时，千万别让所有请求无脑穿透打死 MySQL，必须分层降级：
 
-- 分批预热。
-- 热点 key 逻辑过期。
-- 本地缓存兜底。
-- 回源限流。
+| 层次 | 关键动作 |
+| :--- | :--- |
+| 应用层 | 给 Redis 客户端设置严格调用超时（如 1~2 秒）与熔断，绝不让工作线程无限挂起 |
+| 接口层 | 核心读接口限流后查 DB；非核心推荐/排行榜直接降级返回空或静态兜底；登录验证码直接报错或切备用通道 |
+| 缓存层 | 极热点基础配置加一层短 TTL 本地缓存（如 Caffeine）兜底 |
+| 数据库层 | 严格限制回源并发数，保住 MySQL 连接池不崩 |
+| 运维层 | 主从 + 哨兵或 Redis Cluster 高可用部署，配齐监控告警 |
 
-### Redis 整体不可用
+## 4. 大 Key 与热点 Key 治理
 
-处理思路：
+### 大 Key（Value 体积过大或元素过多）
+典型例子：单个 `String` 存了几 MB JSON、一个 `Hash` 塞了几十万字段、一个 `Set`/`ZSet` 长期只增不减。它会拖慢网络传输、序列化、主从同步与集群槽位迁移，直接 `DEL` 还会在主线程原地释放大块内存导致明显停顿。
 
-| 层次 | 做法 |
-| --- | --- |
-| 应用层 | 设置 Redis 调用超时，不要无限卡住 |
-| 接口层 | 非核心接口降级，核心接口直接查 DB 并限流 |
-| 缓存层 | 本地缓存兜底热点配置 |
-| 数据库层 | 限制回源并发，保护 MySQL |
-| 运维层 | 主从、哨兵或 Cluster，监控告警 |
+治理手段：按日期/店铺/分页维度**拆 key**；队列类结构强制 `LTRIM` 控长；大集合遍历改用 `HSCAN`/`SSCAN`/`ZSCAN` 分页；定期用 `redis-cli --bigkeys` 或 `MEMORY USAGE` 巡检；删除大 key 一律用异步命令 **`UNLINK`**（把实际内存释放丢给后台 `lazyfree` 线程）。
 
-Redis 挂了不要让所有请求无脑打 MySQL。更合理的是：
+### 热点 Key（单个 Key 承受超高 QPS）
+常见于秒杀商品详情、首页全局配置、爆款库存、热榜 TopN。哪怕 Redis 集群有几十个分片，单个 key 永远只落在一个 slot 上，极易把单节点网卡打满。
 
-```text
-核心读接口：限流后查 DB
-非核心推荐/排行榜：返回空或旧数据
-登录验证码：直接失败或走备用通道
-```
+| 方案 | 适用场景 | 注意点 |
+| :--- | :--- | :--- |
+| 本地缓存（Caffeine） | 读多写少、允许短时间不一致 | TTL 要短，更新时配合 MQ/PubSub 失效，接受多实例短暂差异 |
+| 逻辑过期 | 热点详情页 | 防止过期瞬间击穿 |
+| Key 分片（加随机后缀副本） | 单 key 读或计数压力打爆单节点 | 写时需同步多份或汇总，增加维护复杂度 |
+| 入口限流 + 活动前预热 | 突发秒杀流量 | 保护下游不崩溃 |
 
-## 大 key
+## 5. 缓存预热的正确边界
 
-大 key 不是只看 key 名字长，而是 value 太大。
+预热不是把整张表全灌进 Redis，只预热**首页配置、大促活动商品、热门榜单、秒杀库存**，不要预热冷门数据、大对象或没有过期策略的 key。标准步骤是：查出目标 ID 列表 → 分批查 MySQL → 写入 Redis（带随机 TTL 抖动）→ 记录预热成功数与失败项以便补刷。
 
-常见大 key：
+## 6. 商品详情接口完整防御链路
 
-- 一个 `String` 存几 MB JSON。
-- 一个 `Hash` 有几十万字段。
-- 一个 `Set` 存大量用户 ID。
-- 一个 `ZSet` 长期不清理。
+把穿透、击穿、雪崩的防护串到同一个读接口里，完整执行路径如下：
 
-风险：
-
-- 网络传输慢。
-- 序列化慢。
-- 删除慢。
-- 迁移慢。
-- 主从同步压力大。
-
-治理：
-
-- 拆 key，比如按日期、店铺、分页拆。
-- 控制集合长度，比如 `LTRIM`。
-- 大集合分页读，不一次性 `SMEMBERS`。
-- 定期扫描大 key。
-- 删除大 key 用异步删除能力或分批删除。
-
-## 热点 key
-
-热点 key 是某一个 key 被大量访问。
-
-常见场景：
-
-- 秒杀商品详情。
-- 首页配置。
-- 爆款商品库存。
-- 热榜 TopN。
-
-处理：
-
-| 方案 | 适合场景 |
-| --- | --- |
-| 本地缓存 | 读多写少、允许短暂不一致 |
-| 逻辑过期 | 热点详情页 |
-| key 分片 | 单 key 计数压力过大 |
-| 限流 | 突发流量 |
-| 预热 | 活动开始前 |
-
-本地缓存注意：
-
-- TTL 要短。
-- 更新时要能失效。
-- 多实例不一致要能接受。
-
-## 缓存预热
-
-预热不是把所有数据塞进 Redis。
-
-适合预热：
-
-- 首页配置。
-- 活动商品。
-- 热门榜单。
-- 秒杀库存。
-
-预热流程：
-
-```text
-1. 查出需要预热的数据 ID
-2. 分批加载 MySQL
-3. 写 Redis
-4. TTL 加随机抖动
-5. 记录预热结果和失败项
-```
-
-不要预热：
-
-- 冷门数据。
-- 大对象。
-- 不确定是否会访问的数据。
-- 没有过期策略的数据。
-
-## 接口落地流程
-
-商品详情接口可以这样设计：
-
-```text
-1. 参数校验
-2. 查 Redis
-3. 命中空值：返回不存在
-4. 命中正常值：返回
-5. 未命中：尝试拿重建锁
-6. 拿到锁：查 DB，写缓存，释放锁
-7. 没拿到锁：短暂等待后再查缓存
-8. DB 不存在：写空值缓存
-9. DB 存在：写正常缓存，TTL 加抖动
-```
-
-## 去空话检查
-
-- [ ] 穿透有参数校验、空值缓存或布隆过滤器。
-- [ ] 击穿有互斥回源或逻辑过期。
-- [ ] 雪崩有 TTL 抖动、限流和降级。
-- [ ] 大 key 有拆分和容量上限。
-- [ ] 热点 key 有预热、本地缓存或逻辑过期。
-- [ ] Redis 不可用时接口有明确返回策略。
-
-## 参考
-
-- [Redis EXPIRE](https://redis.io/docs/latest/commands/expire/)
+<NoteFlow :steps="[
+  { title: '入口参数校验', desc: '拦截非法 ID（null / ≤ 0），直接返回参数错误。' },
+  { title: '查询 Redis', desc: '命中空值标记 __NULL__ 直接返回不存在；命中正常缓存反序列化返回。' },
+  { title: '缓存未命中：抢占互斥重建锁', desc: '用 SET NX PX（或 Redisson RLock）保证同时间只有一个线程回源。' },
+  { title: '持锁线程回源与回填', desc: '查 MySQL：不存在写短 TTL 空值标记；存在则写正常缓存并加随机 TTL 抖动，finally 中 Lua 安全释放锁。' },
+  { title: '未获锁线程等待重试', desc: '短暂 sleep（如 50ms）后重查 Redis，命中即返回，避免并发穿透数据库。' }
+]" />

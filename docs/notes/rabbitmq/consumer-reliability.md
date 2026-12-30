@@ -5,118 +5,19 @@ sidebarTitle: 消费者可靠性
 
 # RabbitMQ 消费者可靠性
 
-> 消费者可靠性的核心问题是：消息到达消费者后，业务真的处理成功了吗？失败时会不会丢？重复投递时会不会重复执行业务？
+生产端千辛万苦把消息安全送进了队列，消费端一旦写得草率，照样会丢消息、重复扣款、被毒丸消息打爆 CPU 或把数据库拖死。消费者可靠性必须同时守住五条防线：
 
-## 消费者要负责什么
+| 消费端风险 | 对应防线与底层机制 |
+| :--- | :--- |
+| 收到消息还没写库就进程崩溃 | **Manual ACK**（数据库事务提交后再发 `basic.ack`） |
+| 坏消息（毒丸）反复报错打爆集群 | `basicNack(..., false)` + `default-requeue-rejected: false` + 有限次延迟重试 + **DLQ** |
+| ACK 前宕机或生产重发导致重复消费 | **数据库级幂等**（唯一约束 / 消费日志表 / 状态机条件更新） |
+| 单节点囤积消息撑爆内存或压垮 DB | 合理控制 **`prefetch`**（AMQP `basic.qos`）与 **`concurrency`** |
+| 外部接口（支付/短信/物流）重复执行 | 调用外部系统时透传 `requestId = messageId + consumerName` 或业务单号 |
 
-消费者不是收到消息就完事。
+## 底层机制：Spring 消费容器是怎么控速与确认的？
 
-它至少要保证：
-
-```text
-1. 业务成功后再 ack。
-2. 业务失败时消息能重试或进死信。
-3. 重复消息不会重复执行业务。
-4. 消费速度不会把自己打爆。
-5. 异常消息不会无限 requeue。
-```
-
-对应机制：
-
-| 问题 | 机制 |
-| --- | --- |
-| 处理前消息不能删除 | manual ack |
-| 业务失败不能丢 | nack + 重试队列 / 死信队列 |
-| 重复消费不能重复写业务 | 幂等表 / 唯一约束 / 状态机 |
-| 消费者不能被压垮 | prefetch + concurrency |
-| 毒丸消息不能无限循环 | 最大重试次数 + DLQ |
-
-## ack 是什么
-
-RabbitMQ 把消息投递给消费者后，需要知道：
-
-```text
-这条消息可以从队列里删除了吗？
-```
-
-消费者通过 ack 告诉 RabbitMQ：
-
-```text
-我已经处理完成，你可以删除了。
-```
-
-如果消费者没有 ack 就断开连接，RabbitMQ 会重新投递消息。
-
-这就是为什么可靠消费通常是：
-
-```text
-manual ack + 业务幂等
-```
-
-## ack 模式
-
-### 自动 ack
-
-自动 ack 的语义是：
-
-```text
-消息投递出去后，Broker 就认为成功了。
-```
-
-风险：
-
-```text
-消费者收到消息。
-Broker 认为已经完成。
-消费者还没处理业务就宕机。
-消息丢失。
-```
-
-所以自动 ack 不适合核心业务。
-
-### Spring AUTO
-
-Spring AMQP 的 `AUTO` 不是 RabbitMQ 原生自动 ack。
-
-它通常表示：
-
-```text
-listener 方法正常返回，容器 ack。
-listener 方法抛异常，容器按规则 reject / requeue。
-```
-
-它适合简单业务，但核心链路我更倾向于 manual ack。
-
-原因是 manual ack 能把边界写得很清楚：
-
-```text
-业务事务提交成功后，我才 ack。
-```
-
-### manual ack
-
-manual ack 由代码显式控制：
-
-```text
-basicAck:
-    消费成功。
-
-basicNack:
-    消费失败，可以选择是否 requeue。
-
-basicReject:
-    拒绝单条消息。
-```
-
-核心业务推荐：
-
-```text
-acknowledge-mode: manual
-```
-
-## Spring Boot 配置
-
-`application.yml`：
+在 `application.yml` 中配置消费端基准参数时，每一项都直接作用于 `SimpleMessageListenerContainer` 与 AMQP 协议层：
 
 ```yaml
 spring:
@@ -130,58 +31,18 @@ spring:
         default-requeue-rejected: false
 ```
 
-含义：
+- **`acknowledge-mode: manual`**（对应枚举 `AcknowledgeMode.MANUAL`）：通知容器在订阅队列时发送 `basic.consume(noAck=false)`，且容器不替业务发 ACK，把确认权完全交给业务代码中的 `com.rabbitmq.client.Channel`。相比之下，原生自动 ACK（`NONE`）是 Broker 发出去就删（极易丢消息）；Spring `AUTO` 是容器根据方法是否抛异常代发 ACK/Reject（边界不如手动清晰）。
+- **`prefetch: 10`**（底层 AMQP `basic.qos(10)`）：为每个消费者信道设置“未确认消息滑动窗口”。Broker 推满 10 条 `Unacked` 就停手，消费者每确认一条才补一条。它既保护消费者 JVM 堆内存不被积压消息撑爆，也避免慢消费者囤活导致其他空闲节点饥饿，同时把进程重启时的消息重投范围控制在 10 条以内。
+- **`concurrency: 2` / `max-concurrency: 8`**：容器启动 2 个消费者线程（每个线程独占一条 AMQP `Channel` 和一个本地 `BlockingQueueConsumer`），高负载时动态扩到最多 8 个。并发绝不是越大越好——必须评估下游数据库连接池上限和行锁竞争。
+- **`default-requeue-rejected: false`**：兜底安全阀。万一某处漏捕异常直接抛给容器，容器发 `basic.reject(requeue=false)` 而非 `true`，彻底封死毒丸无限循环的路。
 
-| 配置 | 作用 |
-| --- | --- |
-| `acknowledge-mode: manual` | 手动 ack |
-| `prefetch: 10` | 每个消费者最多同时拿 10 条未 ack 消息 |
-| `concurrency: 2` | 初始消费者线程数 |
-| `max-concurrency: 8` | 最大消费者线程数 |
-| `default-requeue-rejected: false` | 异常时默认不重新入队，避免无限循环 |
+## 分层设计：为什么 Listener 与 `@Transactional` Service 必须拆开？
 
-`prefetch` 不要乱设太大。
+把 `@Transactional` 直接贴在 `@RabbitListener` 方法上并在方法内调 `channel.basicAck(...)` 是典型隐患——因为 Spring AOP 代理真正执行数据库 `COMMIT` 是在方法返回之后，一旦提交阶段发生死锁或连接中断回滚，早一步发出的 `basicAck` 已经让 Broker 把消息删掉了。
 
-如果单条消息处理耗时长，prefetch 太大会导致：
-
-- 消费者内存压力变大。
-- 消息长时间处于 unacked。
-- 其他消费者拿不到消息。
-- 服务停止时大量消息需要重新入队。
-
-## 正确的 ack 顺序
-
-最安全的顺序：
-
-```text
-收到消息
-  -> 调用事务 service
-  -> 幂等判断
-  -> 执行业务
-  -> 事务提交成功
-  -> listener basicAck
-```
-
-注意一个细节：
-
-如果 `@RabbitListener` 方法本身加了 `@Transactional`，然后在方法内部 `basicAck`：
-
-```text
-basicAck 可能早于事务真正提交。
-```
-
-更清晰的写法是：
-
-```text
-Listener 不开事务。
-Listener 调用带 @Transactional 的 Service。
-Service 返回后事务已经提交。
-Listener 再 ack。
-```
-
-## 推荐代码结构
-
-### Listener 负责 MQ 边界
+把协议边界和事务边界拆成两层，每层类的职责非常干净：
+- **`OrderCreatedConsumer`（Listener 层）**：无事务注解；负责从 `MessageProperties` 提取 `deliveryTag` 和 `messageId`（为空时兜底取 `event.eventId()`），根据 Service 的执行结果调用 `Channel#basicAck` 或 `Channel#basicNack`。
+- **`OrderCreatedConsumerService`（Service 层）**：加 `@Transactional(rollbackFor = Exception.class)`；在同一本地事务内完成**消费日志表占位（`uk_message_consumer(message_id, consumer_name)`）+ 核心业务落库 + 标记成功**。Service 正常返回即意味着数据库 100% 提交，此时 Listener 再调 `basicAck` 绝无提前确认风险。
 
 ```java
 @Component
@@ -194,7 +55,6 @@ public class OrderCreatedConsumer {
     public void onMessage(OrderCreatedEvent event, Message message, Channel channel) throws IOException {
         long deliveryTag = message.getMessageProperties().getDeliveryTag();
         String messageId = message.getMessageProperties().getMessageId();
-
         if (!StringUtils.hasText(messageId)) {
             messageId = event.eventId();
         }
@@ -203,6 +63,7 @@ public class OrderCreatedConsumer {
             consumerService.consume(event, messageId);
             channel.basicAck(deliveryTag, false);
         } catch (DuplicateMessageException exception) {
+            // 重复消息说明之前已成功生效，直接 ACK 消掉，绝不 NACK
             channel.basicAck(deliveryTag, false);
         } catch (RetryableMessageException exception) {
             channel.basicNack(deliveryTag, false, false);
@@ -213,155 +74,26 @@ public class OrderCreatedConsumer {
 }
 ```
 
-这里的策略：
+## 毒丸隔离、有限次退避重试与幂等底线
 
-```text
-成功：
-    ack。
+### 1. 绝不无限 `requeue=true`，改用阶梯延迟重试 + DLQ
 
-重复消息：
-    ack。
+一旦把 `basicNack(deliveryTag, false, true)` 写成 `requeue=true`，无法处理的毒丸消息会在毫秒内不断回队头、不断报错，瞬间把消费者打挂。正确流程是 `requeue=false` 配合有限次阶梯重试：
 
-可重试失败：
-    nack(false)，进入重试或死信。
+<NoteFlow :steps="[
+  { title: '第 1 次失败 -> 延迟 10 秒重试', desc: '消息头附带 messageId、retryCount=1、firstFailureTime、lastFailureReason，避免只靠查零散日志。' },
+  { title: '第 2 次失败 -> 延迟 30 秒重试', desc: '给下游瞬时抖动留出恢复喘息时间。' },
+  { title: '第 3 次失败 -> 延迟 2 分钟重试', desc: '最后一次自动重试机会。' },
+  { title: '超过 3 次 -> 进入终态死信队列（DLQ）', desc: '停止自动重试，触发告警，人工修复根因后安全重放（重放过程本身也受幂等保护）。' }
+]" />
 
-未知异常：
-    nack(false)，避免无限 requeue。
-```
+### 2. `redelivered` 只是提示，数据库防线才是真幂等
 
-### Service 负责业务事务
+Broker 重新投递未 ACK 消息时，会在协议属性里把 `redelivered` 置为 `true`。**千万别拿 `redelivered` 当唯一幂等依据**——生产者因为 Confirm 丢包而重发的新消息，`redelivered` 依然是 `false`。
 
-```java
-@Service
-@RequiredArgsConstructor
-public class OrderCreatedConsumerService {
-
-    private static final String CONSUMER_NAME = "orderCreatedConsumer";
-
-    private final MqConsumeLogMapper consumeLogMapper;
-    private final CouponService couponService;
-
-    @Transactional(rollbackFor = Exception.class)
-    public void consume(OrderCreatedEvent event, String messageId) {
-        boolean firstConsume = consumeLogMapper.tryStart(messageId, CONSUMER_NAME);
-        if (!firstConsume) {
-            throw new DuplicateMessageException(messageId);
-        }
-
-        couponService.issueByOrder(event.userId(), event.orderId());
-        consumeLogMapper.markSuccess(messageId, CONSUMER_NAME);
-    }
-}
-```
-
-这样事务边界和 ack 边界就清楚了：
-
-```text
-Service 返回成功 -> 事务已提交 -> Listener ack。
-```
-
-## 失败消息怎么处理
-
-### 不要无限 requeue
-
-危险写法：
-
-```java
-channel.basicNack(deliveryTag, false, true);
-```
-
-`requeue = true` 表示重新放回队列。
-
-如果业务永远处理不了这条消息，它会反复投递：
-
-```text
-消费失败
-  -> requeue
-  -> 立即又消费
-  -> 又失败
-  -> 又 requeue
-```
-
-这叫毒丸消息，会拖垮消费者。
-
-### 推荐进入重试或死信
-
-更推荐：
-
-```java
-channel.basicNack(deliveryTag, false, false);
-```
-
-含义：
-
-```text
-不重新入原队列。
-如果队列配置了 DLX，就进入死信交换机。
-```
-
-然后用：
-
-- 延迟队列做重试。
-- 死信队列做最终兜底。
-
-## 重试策略
-
-重试要有次数上限。
-
-比如：
-
-```text
-第 1 次失败：10 秒后重试
-第 2 次失败：30 秒后重试
-第 3 次失败：2 分钟后重试
-超过 3 次：进入死信队列
-```
-
-重试消息要带上：
-
-```text
-messageId
-retryCount
-firstFailureTime
-lastFailureReason
-```
-
-不要只靠日志。
-
-否则出了问题很难追。
-
-## 幂等是消费者可靠性的核心
-
-RabbitMQ 可靠消费通常是至少一次。
-
-这意味着：
-
-```text
-消息可能重复。
-```
-
-重复来源：
-
-- 业务成功但 ack 前宕机。
-- ack 在网络中丢失。
-- 生产者 confirm 丢失后重发。
-- 死信消息人工重投。
-- 重试队列重新投递。
-
-所以消费者必须幂等。
-
-常见做法：
-
-### 业务唯一约束
-
-```sql
-create unique index uk_order_coupon
-    on user_coupon(order_id, coupon_type);
-```
-
-重复发券时，数据库唯一键兜住。
-
-### 消费日志表
+真正可靠的幂等永远落在存储层：
+- **业务唯一约束**：`create unique index uk_order_coupon on user_coupon(order_id, coupon_type);`
+- **消费日志表**：联合唯一键必须包含 `(message_id, consumer_name)`，支持同一条消息被多个不同业务消费者独立幂等处理：
 
 ```sql
 create table mq_consume_log (
@@ -375,254 +107,21 @@ create table mq_consume_log (
 );
 ```
 
-唯一键一定要包含：
-
-```text
-message_id + consumer_name
-```
-
-因为同一条消息可能被多个消费者处理。
-
-### 状态机条件更新
-
-```sql
-update orders
-set status = 'CANCELED',
-    cancel_time = now()
-where id = #{orderId}
-  and status = 'PENDING_PAYMENT';
-```
-
-只有第一次取消成功。
-
-重复消息影响行数为 0，不重复恢复库存。
-
-## `redelivered` 只能当提示
-
-RabbitMQ 重新投递时，消息上可能带：
-
-```text
-redelivered = true
-```
-
-它可以提示：
-
-```text
-这条消息可能之前投递过。
-```
-
-但不要只靠它做幂等。
-
-幂等最终还是要落在：
-
-- 数据库唯一约束。
-- 消费日志。
-- 状态机条件更新。
-
-## prefetch 怎么理解
-
-`prefetch` 控制消费者最多有多少条未 ack 消息。
-
-比如：
-
-```text
-prefetch = 10
-```
-
-表示：
-
-```text
-同一个消费者最多同时持有 10 条 unacked 消息。
-```
-
-如果已经有 10 条没 ack，RabbitMQ 暂时不会继续投递给它。
-
-作用：
-
-- 防止消费者被大量消息压垮。
-- 控制内存占用。
-- 让多个消费者更公平地分配消息。
-
-建议：
-
-| 场景 | prefetch 建议 |
-| --- | --- |
-| 单条处理很快 | 可以适当大一些 |
-| 单条处理很慢 | 小一些，比如 1-10 |
-| 消息体很大 | 小一些 |
-| 严格顺序消费 | 通常设 1，并控制单消费者 |
-| 批量处理 | 根据批大小设置 |
-
-## 消费者并发
-
-消费者并发不是越大越好。
-
-并发会影响：
-
-- 数据库连接池。
-- 下游接口压力。
-- 本地 CPU。
-- 消息顺序。
-- 业务锁竞争。
-
-比如：
-
-```yaml
-spring:
-  rabbitmq:
-    listener:
-      simple:
-        concurrency: 2
-        max-concurrency: 8
-```
-
-这表示容器可以按压力扩展消费者线程。
-
-但如果业务需要同一个订单消息顺序处理，就不能只靠 RabbitMQ 普通队列多消费者。
-
-需要额外设计：
-
-- 按业务 key 分片队列。
-- 同一 key 固定路由。
-- 单队列单消费者。
-- 或用状态机兜住乱序。
-
-## 外部副作用要幂等
-
-消费者里如果调用外部接口，比如：
-
-- 支付系统。
-- 短信服务。
-- 物流系统。
-- 优惠券系统。
-
-也要传幂等号。
-
-否则会出现：
-
-```text
-本地数据库幂等了。
-但外部系统重复执行了。
-```
-
-比如发短信可以接受重复风险，但支付、退款、发券不行。
-
-调用外部系统时建议传：
-
-```text
-requestId = messageId + consumerName
-```
-
-或者使用业务单号：
-
-```text
-paymentNo
-refundNo
-couponIssueNo
-```
-
-## 监控消费者可靠性
-
-重点看这些指标：
-
-```text
-ready:
-    队列中等待消费的消息数。
-
-unacked:
-    已投递给消费者，但还没 ack 的消息数。
-
-consumer count:
-    消费者数量。
-
-deliver rate:
-    投递速率。
-
-ack rate:
-    ack 速率。
-
-redeliver rate:
-    重新投递速率。
-
-dead-letter count:
-    死信数量。
-```
-
-异常信号：
-
-| 现象 | 可能原因 |
-| --- | --- |
-| ready 一直涨 | 消费太慢或消费者挂了 |
-| unacked 很高 | 消费者卡住、prefetch 太大、业务阻塞 |
-| redeliver 很高 | 业务反复失败、ack 异常、连接不稳定 |
-| DLQ 增长 | 消息不可处理或下游故障 |
-| 消费者数量为 0 | 服务没启动、监听失败、队列不存在 |
-
-## 消费者可靠性检查清单
-
-上线前检查：
-
-```text
-1. 是否使用 manual ack？
-2. ack 是否发生在业务事务提交之后？
-3. 异常消息是否不会无限 requeue？
-4. 是否有重试次数上限？
-5. 是否配置死信队列？
-6. 是否有消费幂等？
-7. 幂等键是否包含 consumerName？
-8. 重复消息是否直接 ack？
-9. prefetch 是否合理？
-10. 并发是否压垮数据库或下游？
-11. 外部接口是否传幂等号？
-12. 是否监控 ready、unacked、redeliver、DLQ？
-13. 是否能人工重放死信消息？
-14. 重放死信是否仍然幂等？
-15. 消费失败日志是否包含 messageId、orderId、retryCount？
-```
-
-## 常见坑
-
-### ack 早于业务提交
-
-消息已经被删除，但数据库事务后来回滚。
-
-这会丢消息。
-
-### 失败时 `requeue = true`
-
-毒丸消息会一直冲击消费者。
-
-推荐使用延迟重试和死信队列。
-
-### 没有幂等
-
-消费者处理成功但 ack 前宕机，消息会重新投递。
-
-没有幂等就会重复扣库存、重复发券、重复加积分。
-
-### prefetch 太大
-
-大量消息变成 unacked，消费者内存压力变大。
-
-服务重启时还会造成大量消息重新入队。
-
-### 把 redelivered 当唯一依据
-
-`redelivered` 是提示，不是业务幂等保证。
-
-幂等必须靠数据库或业务状态兜住。
-
-## 关联笔记
-
-- [MQ 可靠性总览](/notes/rabbitmq/reliability-overview)
-- [RabbitMQ 生产者可靠性](/notes/rabbitmq/producer-reliability)
-- [RabbitMQ 死信队列](/notes/rabbitmq/dead-letter-queue)
-- [RabbitMQ 延迟队列](/notes/rabbitmq/delay-queue)
-- [MQ 消费幂等](/notes/rabbitmq/message-idempotency)
-
-## 参考
-
-- [RabbitMQ Reliability Guide](https://www.rabbitmq.com/docs/reliability)
-- [RabbitMQ Consumer Acknowledgements and Publisher Confirms](https://www.rabbitmq.com/docs/confirms)
-- [RabbitMQ Consumers](https://www.rabbitmq.com/docs/consumers)
-- [Spring AMQP Listener Container Configuration](https://docs.spring.io/spring-amqp/reference/amqp/containerAttributes.html)
+- **状态机条件更新**：`update orders set status = 'CANCELED', cancel_time = now() where id = #{orderId} and status = 'PENDING_PAYMENT';`，只有影响行数为 `1` 才回补库存。
+- **外部系统透传幂等号**：消费端调用支付、退款、物流、发券等三方接口时，必须传入 `requestId = messageId + consumerName` 或业务单号（`paymentNo` / `refundNo` / `couponIssueNo`）。
+
+### 3. `prefetch` 与顺序消费的取舍
+
+- 单条处理慢 / 含 DB 事务：`prefetch` 设小（`1`~`10`）；消息体很大时同样设小防 OOM；轻量快消费可适当调大。
+- **严格顺序消费（如同一订单的创建 → 支付 → 发货事件）**：普通队列一旦多消费者并发（`concurrency > 1`），消息必然乱序。需要按业务 key（如 `orderId % N`）哈希路由到固定分片队列并保证**单队列单消费者 + `prefetch = 1`**，或者在业务层用状态机与版本号兜住乱序。
+
+## 消费端监控面板：六个必盯指标
+
+| 监控指标 | 含义 | 异常根因定位 |
+| :--- | :--- | :--- |
+| `ready` | 队列待投递消息数 | 持续攀升 → 消费速率低于生产速率、下游变慢或消费者全挂 |
+| `unacked` | 已推给消费者未 ACK 数 | 居高不下 → 业务线程阻塞/死锁、漏写 `basicAck` 或 `prefetch` 太大 |
+| `consumer count` | 在线消费者数量 | 跌为 `0` → 应用未起、监听容器异常停止或队列不存在 |
+| `deliver / ack rate` | 投递与确认速率 | `deliver` 长期高于 `ack` → 消费端出现明显积压 |
+| `redeliver rate` | 重投速率 | 骤增 → 业务持续报错、连接闪断或误用 `requeue=true` |
+| `dead-letter count` | 死信队列消息数 | 任何新增都应告警 → 排查毒丸消息或下游硬故障 |

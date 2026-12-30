@@ -3,296 +3,111 @@ title: Git 合并策略
 sidebarTitle: 合并策略
 ---
 
-# Git 合并策略
+# Git 合并策略：`--no-ff` 与 `-s ours` 深度对照
 
-> `git merge --no-ff` 是真正合并代码并保留分支合并记录；`git merge -s ours` 是保留当前分支内容，只记录对方分支已经被吸收。
+同样是敲 `git merge`，加上 `--no-ff` 和加上 `-s ours`，底层干的是性质完全不同的两件事：
 
-## `git merge --no-ff`
+- **`git merge --no-ff`**：**真实合并代码**，同时禁止快进，强制留下双父节点的 merge commit 保留功能边界。
+- **`git merge -s ours`**：**不拿对方任何文件改动**，目录树（`tree`）100% 沿用当前分支，只在提交图里强行补一条“对方分支已被吸收”的父子边。
 
-### 它做什么
+## 1. `--no-ff` 在提交图上改变了什么
 
-命令：
+假设从 `B` 切出功能分支 `feat/story-elements-ai`，提交了 `C` 和 `D`，期间 `main` 没有动过。
+
+如果不加 `--no-ff`，Git 发现 `main` 是 `D` 的直接祖先，就会执行 **Fast-Forward（快进）**——直接把 `main` 指针挪到 `D`，不产生新 commit：
+
+```text
+默认快进（Fast-Forward）：
+A --- B --- C --- D  (main, feat/story-elements-ai)
+```
+
+历史变成一条直线，过两周再翻日志，完全看不出 `C` 和 `D` 当初属于同一个功能分支。
+
+加上 `--no-ff` 后：
 
 ```bash
 git merge --no-ff feat/story-elements-ai -m "合并 AI 剧本 YAML 生成与预览功能"
 ```
 
-含义：
+提交图保留了完整的分支合并气泡：
 
 ```text
-把 feat/story-elements-ai 的代码改动合并进当前分支。
-即使 Git 本来可以 fast-forward，也强制创建一个 merge commit。
+非快进合并（--no-ff）：
+A --- B ----------- M  (main)
+       \           /
+        C ------- D    (feat/story-elements-ai)
 ```
 
-### 为什么要 `--no-ff`
+这个多出来的 merge commit `M` 有两个父指针（第一父 `B`，第二父 `D`），带来四点实打实的工程价值：
 
-如果不用 `--no-ff`，当 `main` 没有新提交时，Git 可能直接快进：
+- **业务边界清晰**：执行 `git log --first-parent main` 只看主线视角时，每个完整功能就是一条干净的中文合并说明。
+- **整块回滚省心**：功能上线后如果出严重事故，直接对 `M` 执行一次 `git revert -m 1 M` 就能把 `C`、`D` 打包撤掉，不用逐个翻找 commit。
+- **不改变最终代码内容**：`--no-ff` 改变的只是 DAG 历史拓扑，合并后的文件快照与普通合并完全一致。
+- **适合多人协作审计**：能够清楚还原每个功能是在哪个时间点合入主线的。
 
-```text
-main 指针直接移动到功能分支最新提交。
-```
+什么时候**不**适合 `--no-ff`？如果团队规范明确要求主线保持完全线性历史（所有 PR 统一走 `rebase` 或 `squash merge`），或者只是顺手改了一个错别字的单个微小提交，就没必要强留分支气泡。
 
-这样历史会变成：
+## 2. `-s ours` 的底层机制与三组同名参数辨析
 
-```text
-A---B---C---D
-```
-
-看不出 `C-D` 是一个功能分支。
-
-使用 `--no-ff` 后，历史更像：
-
-```text
-A---B-------M  main
-     \     /
-      C---D   feat/story-elements-ai
-```
-
-`M` 是 merge commit。
-
-好处：
-
-- 保留功能分支合并边界。
-- 日后可以看出“这一坨提交属于一个功能”。
-- 回滚整个功能更容易。
-- 中文合并说明能直接描述业务功能。
-
-### 什么时候用
-
-适合：
-
-- 功能分支合并到 `main`。
-- 多个提交组成一个完整功能。
-- 希望保留合并记录。
-- 团队习惯主线有 merge commit。
-
-不适合：
-
-- 你想保持完全线性的历史。
-- 团队约定所有 PR squash merge。
-- 单个微小提交不需要分支边界。
-
-## `git merge -s ours`
-
-### 它做什么
-
-命令：
+先看真实命令：
 
 ```bash
 git merge -s ours --no-ff origin/chore/setup-shadcn-tailwind -m "记录合并 shadcn-vue 与工作台界面分支"
 ```
 
-含义：
+在 Git 底层，合并引擎支持多种**策略（Strategy，由 `-s` 指定）**——现代默认策略是 `ort`（取代了旧版 `recursive`，负责标准三方合并），此外还有多分支合并 `octopus`、子目录合并 `subtree`，以及这里的 `ours`。
 
-```text
-创建一个 merge commit。
-这个 merge commit 有两个父提交：当前 main 和对方分支。
-但文件内容完全保留当前 main。
-不拿对方分支的文件改动。
-```
+指定 `-s ours` 时，Git 根本不跑三方文件合并，也不管对方分支改了哪些文件：它直接构造一个新的 commit `M`，把 `parent 1` 设为当前 `main`、`parent 2` 设为对方分支，然后让 `M` 的根 `tree` 哈希**直接指向当前 `main` 的根 `tree`**。
 
-换句话说：
+之所以常把 `-s ours` 和 `--no-ff` 一起写，是因为我们的目的本来就是“在历史图里落下一条合并记录”，加 `--no-ff` 能确保在任何拓扑下都显式生成这个双父 merge commit。
 
-```text
-代码用我们的。
-历史上记录你也已经合进来了。
-```
+### 拆穿最危险的同名混淆：`-s ours` vs `-X ours` vs `--ours`
 
-### 它不是冲突解决里的 ours
+三方合并发生冲突暂停时，Git 的暂存区（`.git/index`）会为每个冲突文件同时保留三个阶段：`stage 1` 是共同祖先（base），`stage 2` 是当前分支（ours），`stage 3` 是对方分支（theirs）。下面三条命令都带着 `ours`，效果却天差地别：
 
-这里特别容易混。
+| 命令 | 参数类型 | 作用范围 | 真实行为 |
+| :--- | :--- | :--- | :--- |
+| `git merge -s ours <branch>` | 合并**策略**（strategy） | 整个分支的所有文件 | **完全无视对方分支**，哪怕对方改了与当前分支毫不冲突的新文件也全部丢弃 |
+| `git merge -X ours <branch>` | 策略**选项**（strategy option） | 仅限发生冲突的代码块 | 没冲突的文件照常合并进来；只在出现冲突的代码块里自动选用当前分支版本 |
+| `git checkout --ours <file>` | 单文件索引检出 | 单个冲突文件 | 冲突暂停时，把暂存区 `stage 2`（当前分支版本）写回工作区覆盖该文件 |
 
-`git merge -s ours` 是一种 merge strategy。
+## 3. `-s ours` 唯一安全的使用场景与双道前置检查
 
-它表示：
+什么时候才轮得到 `-s ours`？典型场景是清理历史旧分支的 `--no-merged` 误报：
 
-```text
-整个合并都采用 ours 策略。
-完全忽略对方分支内容。
-```
+你运行 `git branch -r --no-merged main`，发现 `origin/chore/setup-shadcn-tailwind` 和 `origin/feat/workspace-ui` 还列在“未合并”清单里。但当初这些分支的代码是通过 `cherry-pick`、重新提交或其它分支等价合入 `main` 的，只是 Git 提交图里没有连上父子边。此时用 `-s ours --no-ff` 的目的不是合代码，而是**补齐历史血缘，消除 `--no-merged` 误报**。
 
-它不等于冲突时的：
+::: danger 动用 `-s ours` 之前，必须完成两道硬核对
+绝对不能拍脑袋觉得“这个旧分支看着不重要，直接 `merge -s ours` 吧”。如果对方分支还有没进 `main` 的有效功能，`-s ours` 会把功能彻底丢掉，还让 Git 以为它已经合过了，事后极难察觉。
 
+**检查一：用 `git cherry -v` 验证补丁是否全部等价进入 `main`**
 ```bash
-git checkout --ours file
-```
-
-冲突时的 `--ours` 是针对某个冲突文件选择当前分支版本。
-
-`merge -s ours` 是整个分支合并都不拿对方代码。
-
-## `-s ours` 的正确使用场景
-
-你的这次场景是：
-
-```bash
-git branch -r --no-merged main
 git cherry -v main origin/chore/setup-shadcn-tailwind
 git cherry -v main origin/feat/workspace-ui
 ```
+- 行首全是 **`-`**：说明这些提交的补丁内容已经等价存在于 `main`。
+- 只要出现任何一个 **`+`**：说明仍有补丁没进入 `main`，**严禁执行 `-s ours`**。
 
-发现旧分支在：
-
-```bash
-git branch -r --no-merged main
-```
-
-里还显示“没合并”。
-
-但用：
-
-```bash
-git cherry -v main origin/旧分支
-```
-
-确认这些分支的有效补丁已经等价进入 `main`。
-
-这时才可以：
-
-```bash
-git merge -s ours --no-ff origin/chore/setup-shadcn-tailwind -m "记录合并 shadcn-vue 与工作台界面分支"
-git merge -s ours --no-ff origin/feat/workspace-ui -m "记录合并工作台界面修复分支"
-```
-
-目的不是合代码，而是：
-
-```text
-补上历史合并关系。
-让 Git 认为这些旧分支已经被 main 合并。
-清理 --no-merged 的误报。
-```
-
-## `-s ours` 的危险点
-
-不能这样想：
-
-```text
-这个分支看起来不重要，直接 merge -s ours 吧。
-```
-
-因为 `-s ours` 会把对方分支标记为已合并，但不会拿它的改动。
-
-如果对方分支有还没进入 main 的功能，你这么做等于：
-
-```text
-把功能丢了。
-还让 Git 以为它已经合了。
-```
-
-这是非常危险的。
-
-## 使用 `-s ours` 前必须确认
-
-至少做两类检查。
-
-### 检查分支补丁是否等价进入 main
-
-```bash
-git cherry -v main origin/旧分支
-```
-
-如果输出前面是：
-
-```text
--
-```
-
-说明这个提交的补丁内容已经等价存在于 `main`。
-
-如果前面是：
-
-```text
-+
-```
-
-说明这个提交的补丁内容还没有进入 `main`。
-
-有 `+` 就不要直接 `-s ours`。
-
-### 人工看差异
-
-再看一次：
-
+**检查二：人工复核提交日志与三点 diff**
 ```bash
 git log --oneline --decorate main..origin/旧分支
 git diff main...origin/旧分支
 ```
-
-要确认：
-
-```text
-没有还需要合入的有效代码。
-```
-
-只有确认过，才能用 `-s ours` 记录历史吸收。
-
-## `--no-ff` 和 `-s ours` 一起用是什么意思
-
+人工确认没有遗漏的有效代码、配置文件或静态资源后，才执行：
 ```bash
+git merge -s ours --no-ff origin/chore/setup-shadcn-tailwind -m "记录合并 shadcn-vue 与工作台界面分支"
 git merge -s ours --no-ff origin/feat/workspace-ui -m "记录合并工作台界面修复分支"
 ```
+:::
 
-这里：
+## 4. 决策表与常见误区
 
-```text
--s ours:
-    合并结果采用当前 main 的内容。
+| 场景 | 正确选择 |
+| :--- | :--- |
+| 正常功能分支开发完，要合进 `main` | `git merge --no-ff feature-branch -m "中文说明"` |
+| 功能分支只有单次小提交，且团队要求线性历史 | 按团队规范走 `rebase` 或 `squash merge` |
+| 旧分支在 `--no-merged` 中显示未合并，且 `cherry -v` 全为 `-`、人工 diff 无遗漏 | `git merge -s ours --no-ff origin/old-branch -m "记录合并..."` |
+| 旧分支在 `cherry -v` 中出现 `+` | 严禁 `-s ours`，先看 diff 判断是正常合并、cherry-pick 还是废弃 |
+| 合并冲突中只想某一个文件保留当前分支版本 | 冲突解决里的 `git checkout --ours <file>`，绝不是 `merge -s ours` |
 
---no-ff:
-    强制创建 merge commit，留下分支合并记录。
-```
-
-如果不用 `--no-ff`，在某些情况下可能不会生成你想要的合并记录。
-
-这里的目标本来就是“记录关系”，所以保留 merge commit 是合理的。
-
-## 决策表
-
-| 场景 | 用什么 |
-| --- | --- |
-| 正常功能分支要合进 main | `git merge --no-ff feature` |
-| 功能分支只有一个小提交，团队要求线性历史 | rebase 或 squash，看团队规范 |
-| 旧分支显示未合并，但补丁已等价进入 main | 确认后 `git merge -s ours --no-ff old-branch` |
-| 旧分支还有 `git cherry` 显示 `+` 的提交 | 不要 `-s ours`，先判断是否真实需要合并 |
-| 合并冲突中只想某个文件用当前分支版本 | 冲突解决里的 `--ours`，不是 `merge -s ours` |
-
-## 常见误区
-
-### `-s ours` 是解决冲突的万能办法
-
-不是。
-
-它会忽略整个对方分支。
-
-### `--no-ff` 会改变代码内容
-
-不会。
-
-它主要影响历史形状，让 Git 创建 merge commit。
-
-### `-s ours` 后对方代码也进来了
-
-不会。
-
-它只记录合并关系，不拿对方文件内容。
-
-### 看到 `--no-merged` 就直接合
-
-不一定。
-
-有些分支因为历史关系没连上，看起来没合并，但补丁已经等价进入 main。
-
-要配合 `git cherry -v` 判断。
-
-## 记忆版
-
-```text
---no-ff：
-    真合代码，留合并记录。
-
--s ours：
-    不拿代码，只补历史关系。
-
--s ours 必须先确认：
-    对方有效改动已经在 main 里。
-```
+四条反直觉误区务必记牢：`-s ours` 不是万能冲突解法（它会丢掉整个对方分支）；`--no-ff` 不会改变代码内容；`-s ours` 之后对方代码**不会**进来；看到 `--no-merged` 绝不能不查 `cherry -v` 就直接硬合。

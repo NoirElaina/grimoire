@@ -5,124 +5,34 @@ sidebarTitle: SSE 流式响应
 
 # SSE 流式响应
 
-SSE（Server-Sent Events）适合做“**一次请求，服务端持续返回增量结果**”：
+在大模型对话和 Agent 产品里，一次推理动辄耗时十几秒甚至几分钟。如果等全部生成完再一次性返回 HTTP JSON，用户盯着白屏几秒钟就会关掉页面。**SSE（Server-Sent Events）**天生契合“一次请求、服务端持续推增量”的模型：LLM Token 逐字吐出、Agent 思考阶段切换、工具调用开始与结果回传、长任务进度更新，都能在一条标准 HTTP 连接上丝滑完成。
 
-- LLM token 流式输出
-- Agent 执行进度
-- 工具调用日志
-- 长任务阶段状态
+什么时候该用 SSE，什么时候该用 WebSocket？边界很清楚：只要客户端在流式响应期间不需要高频主动给服务端发消息，**优先用 SSE**（基于纯 HTTP，天然过网关、易鉴权、代码简单）；只有遇到双向高频互动、协同编辑、房间广播或游戏状态同步时，才上 WebSocket。
 
-如果客户端在流期间不需要频繁给服务端发消息，优先用 SSE；如果双方都要高频主动发送，再考虑 WebSocket。
+## SSE 帧协议与推荐事件设计
 
-## 先给实现结论
+SSE 底层并不是什么神秘的二进制协议，它只是服务端在 `Content-Type: text/event-stream; charset=utf-8` 响应流里源源不断输出的纯文本帧，规则只有四条：
+- 每条事件必须以**一个空行（`\n\n`）**结尾，客户端靠空行切帧——漏了空行前端就会一直死等。
+- `event:` 指定事件名（缺省为 `message`），`data:` 携带数据载荷（多行 `data:` 会被客户端用 `\n` 自动拼成一块）。
+- 以冒号开头的行（如 `: ping\n\n`）是注释帧，浏览器会自动忽略，工程上专门用来发**保活心跳**，防止中间代理或负载均衡因长时间无数据掐断连接。
 
-做聊天或 Agent 流式接口时，建议直接按这套落地：
+做 Agent 流式接口时，千万不要偷懒只推一坨纯文本 `data: 正在生成...`，一旦后续要展示“正在调用哪个工具”“哪一步报错了”，前后端就会彻底失控。建议从第一天起就把事件协议拆清楚：
 
-1. 前端用 `fetch + ReadableStream` 发 `POST`，不要硬套 `EventSource`。
-2. 后端返回 `Content-Type: text/event-stream; charset=utf-8`。
-3. 每条消息按 `event + data + 空行` 输出，并且每次输出后 `flush`。
-4. 事件协议一开始就拆成 `delta`、`status`、`tool_start`、`tool_result`、`error`、`done`。
-5. 长任务加心跳，代理层关闭缓冲，结束时显式发送 `done`。
+| 事件名 | 载荷示例 | 前端消费用途 |
+| --- | --- | --- |
+| `message_start` | `{"messageId":"msg_001"}` | 创建一条新的助手消息气泡 |
+| `status` | `{"phase":"thinking"}` | 切换顶部状态条（`thinking` / `tool` / `finalizing`） |
+| `delta` | `{"text":"正在查询订单"}` | 追加流式文本增量 |
+| `tool_start` | `{"toolCallId":"tool_001","toolName":"queryOrder"}` | 在工具时间线上插入“执行中”节点 |
+| `tool_result` | `{"toolCallId":"tool_001","output":"订单已发货"}` | 更新对应工具节点的执行结果 |
+| `error` | `{"message":"模型服务暂时不可用"}` | 在流内体面提示错误，而不是悄悄断流 |
+| `done` | `{}` | 显式宣告正常结束（切忌让前端靠连接关闭去猜是否成功） |
 
-## SSE 数据格式
+## 前端实现：为什么选 `fetch + ReadableStream` 而不是 `EventSource`？
 
-SSE 本质是服务端不断输出文本帧。最小帧长这样：
+浏览器原生提供了 `EventSource` API，但它有个致命局限：**只支持 `GET` 请求，不支持传 `POST` JSON Body，也不能自定义 `Authorization: Bearer ...` 请求头**（鉴权只能靠 Cookie）。因此 `EventSource` 仅适合简单的通知流；而聊天与 Agent 接口通常要传 `sessionId`、历史消息和模型参数，工程上几乎清一色采用 **`fetch + ReadableStream`** 自己按空行拆帧。
 
-```text
-data: hello
-```
-
-更推荐带事件名：
-
-```text
-event: delta
-data: {"text":"Hel"}
-
-event: delta
-data: {"text":"lo"}
-
-event: done
-data: {}
-```
-
-关键规则：
-
-- 一条事件用空行结束。
-- `event:` 表示事件类型。
-- `data:` 表示事件数据。
-- 多行 `data:` 会被客户端拼成一个数据块。
-- `: ping` 是注释帧，常用来做心跳。
-
-## 推荐事件协议
-
-Agent 产品不要只推一坨文本。前后端最好先约定事件类型：
-
-| 事件 | 用途 |
-| --- | --- |
-| `message_start` | 创建一条 assistant 消息 |
-| `delta` | 追加文本增量 |
-| `status` | 展示阶段状态，例如 thinking、tool、finalizing |
-| `tool_start` | 工具开始执行 |
-| `tool_result` | 工具执行结果 |
-| `error` | 流内错误 |
-| `done` | 正常结束 |
-
-对应的输出可以是：
-
-```text
-event: message_start
-data: {"messageId":"msg_001"}
-
-event: status
-data: {"phase":"thinking"}
-
-event: delta
-data: {"text":"正在查询订单"}
-
-event: tool_start
-data: {"toolCallId":"tool_001","toolName":"queryOrder"}
-
-event: tool_result
-data: {"toolCallId":"tool_001","output":"订单已发货"}
-
-event: done
-data: {}
-
-```
-
-这样前端可以分别渲染文本、状态、工具时间线和错误提示。
-
-## 前端实现：什么时候用 `EventSource`
-
-`EventSource` 只适合简单 GET 流：
-
-- 不需要 `POST` body
-- 不需要自定义鉴权 header
-- 鉴权可以靠 cookie
-- 不需要自己控制底层 parser
-
-```ts
-const source = new EventSource('/api/chat/stream')
-
-source.addEventListener('delta', (event) => {
-  const data = JSON.parse(event.data)
-  console.log(data.text)
-})
-
-source.addEventListener('done', () => {
-  source.close()
-})
-
-source.onerror = () => {
-  source.close()
-}
-```
-
-聊天和 Agent 接口通常需要传 `message`、`sessionId`、历史消息、模型参数，所以更常见的是 `POST`。这时用 `fetch + ReadableStream`。
-
-## 前端实现：`fetch + ReadableStream`
-
-先定义前端收到的帧：
+把前端封装成独立的流式客户端模块（不要把读流逻辑散落在页面组件里）：
 
 ```ts
 type StreamEvent =
@@ -134,16 +44,7 @@ type StreamEvent =
   | { event: 'error'; data: { message: string } }
   | { event: 'done'; data: Record<string, never> }
 
-type RawSseFrame = {
-  event: string
-  data: string
-}
-```
-
-再写一个 SSE 帧解析器：
-
-```ts
-function parseSseFrame(frame: string): RawSseFrame | null {
+function parseSseFrame(frame: string): { event: string; data: string } | null {
   let event = 'message'
   const dataLines: string[] = []
 
@@ -155,38 +56,20 @@ function parseSseFrame(frame: string): RawSseFrame | null {
     const rawValue = separatorIndex === -1 ? '' : line.slice(separatorIndex + 1)
     const value = rawValue.startsWith(' ') ? rawValue.slice(1) : rawValue
 
-    if (field === 'event') {
-      event = value
-    }
-
-    if (field === 'data') {
-      dataLines.push(value)
-    }
+    if (field === 'event') event = value
+    if (field === 'data') dataLines.push(value)
   }
 
-  if (dataLines.length === 0) return null
-
-  return {
-    event,
-    data: dataLines.join('\n')
-  }
+  return dataLines.length === 0 ? null : { event, data: dataLines.join('\n') }
 }
-```
 
-最后封装请求、读流、解析和中断：
-
-```ts
 export async function streamChat(
   input: {
     sessionId: string
     message: string
     messages: Array<{ role: 'user' | 'assistant'; content: string }>
   },
-  options: {
-    token: string
-    signal?: AbortSignal
-    onEvent: (event: StreamEvent) => void
-  }
+  options: { token: string; signal?: AbortSignal; onEvent: (event: StreamEvent) => void }
 ) {
   const response = await fetch('/api/chat/stream', {
     method: 'POST',
@@ -211,7 +94,6 @@ export async function streamChat(
     if (done) break
 
     buffer += decoder.decode(value, { stream: true })
-
     const frames = buffer.split(/\r?\n\r?\n/)
     buffer = frames.pop() ?? ''
 
@@ -219,17 +101,10 @@ export async function streamChat(
       const parsed = parseSseFrame(frame)
       if (!parsed) continue
 
-      const event = {
-        event: parsed.event,
-        data: JSON.parse(parsed.data)
-      } as StreamEvent
-
+      const event = { event: parsed.event, data: JSON.parse(parsed.data) } as StreamEvent
       options.onEvent(event)
 
-      if (event.event === 'error') {
-        throw new Error(event.data.message)
-      }
-
+      if (event.event === 'error') throw new Error(event.data.message)
       if (event.event === 'done') {
         await reader.cancel()
         return
@@ -239,91 +114,50 @@ export async function streamChat(
 }
 ```
 
-组件里只处理 UI 状态，不要把读流逻辑塞进页面组件：
+这里有三个决定稳定性的底层细节：
+1. **`decoder.decode(value, { stream: true })`**：TCP 分包可能刚好把一个 3 字节的中文 UTF-8 字符从中间劈开，开启 `stream: true` 后，`TextDecoder` 会自动缓存末尾不完整的字节，等下一个 chunk 到了再拼接解码，彻底杜绝乱码。
+2. **`buffer = frames.pop() ?? ''`**：同样因为网络分包，末尾那一段可能是不完整的半帧，必须用 `pop()` 留回 `buffer` 等下次拼完再解析。
+3. **`AbortController` 与 `AbortSignal`**：在 React/Vue 组件里通过 `useRef<AbortController>()` 保存控制器并传入 `options.signal`，用户点“停止生成”时调用 `controller.abort()`，既立刻中断前端读流，也会关闭底层 TCP 连接通知后端停止继续烧模型 Token。
 
-```tsx
-const [answer, setAnswer] = useState('')
-const [running, setRunning] = useState(false)
-const abortRef = useRef<AbortController | null>(null)
+## 后端实现：Spring Boot 写响应流与 `SseEmitter`
 
-async function send(message: string) {
-  const controller = new AbortController()
-  abortRef.current = controller
-  setAnswer('')
-  setRunning(true)
+在 Spring Boot 后端，输出 SSE 主要有两种写法：**直接操作 `HttpServletResponse` 的 `PrintWriter`**，或者使用 Spring MVC 提供的 **`SseEmitter`**。
 
-  try {
-    await streamChat(
-      {
-        sessionId,
-        message,
-        messages
-      },
-      {
-        token,
-        signal: controller.signal,
-        onEvent(event) {
-          if (event.event === 'delta') {
-            setAnswer((current) => current + event.data.text)
-          }
-        }
-      }
-    )
-  } finally {
-    setRunning(false)
-    abortRef.current = null
-  }
-}
+直接写响应流对底层格式、心跳和即时 `flush()` 的掌控力最强。设计时要把 Web 层、SSE 协议层和 Agent 业务层彻底解耦：
 
-function stop() {
-  abortRef.current?.abort()
-}
-```
-
-## 后端实现：Spring Boot 直接写响应流
-
-后端可以用 `SseEmitter`，也可以直接写响应流。对接 LLM token 流时，直接写响应流更容易控制格式。
-
-先定义请求和 writer：
-
-```java
-public record ChatRequest(
-        String sessionId,
-        String message
-) {
-}
-```
+- **`SseWriter`**：专门封装协议格式化，每次写完必须显式调用 `writer.flush()`，否则数据会憋在 JVM 缓冲区里根本发不出去。
+- **`AgentStreamListener` & `AgentRunner`**：纯业务回调接口（`onToken`、`onStatus`、`onToolStart`、`onToolResult`），**严禁依赖任何 Servlet/HTTP 类**，这样 Agent 核心逻辑既能接 SSE，也能接 WebSocket 或命令行单测。
+- **`ChatController`**：只管设置关键 HTTP 响应头——`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache`、`Connection: keep-alive` 以及告诉 Nginx 别缓冲的 `X-Accel-Buffering: no`。
+- **`ChatStreamService`**：桥接 `AgentRunner` 与 `SseWriter`，并起一个 `ScheduledExecutorService` 每 15 秒推送 `: ping` 心跳（在 `finally` 里务必 `shutdownNow()` 防止线程泄漏）；发生异常时先推 `event: error` 给前端再结束。
 
 ```java
 @Component
 public class SseWriter {
-
     private final ObjectMapper objectMapper;
 
     public SseWriter(ObjectMapper objectMapper) {
         this.objectMapper = objectMapper;
     }
 
-    public void writeEvent(PrintWriter writer, String event, Object data) throws IOException {
+    public synchronized void writeEvent(PrintWriter writer, String event, Object data) throws IOException {
         writer.write("event: " + event + "\n");
         writer.write("data: " + objectMapper.writeValueAsString(data) + "\n\n");
         writer.flush();
     }
 
-    public void writeHeartbeat(PrintWriter writer) {
+    public synchronized void writeHeartbeat(PrintWriter writer) {
         writer.write(": ping\n\n");
         writer.flush();
     }
 }
 ```
 
-Controller 只负责 HTTP 层：
+（注意这里给 `SseWriter` 的写方法加上了 `synchronized`，因为定时心跳线程和主推理线程会并发往同一个 `PrintWriter` 写数据，不加锁可能把 `: ping` 穿插到某条 JSON 的中间把帧写花。）
 
 ```java
 @RestController
 @RequestMapping("/api/chat")
 public class ChatController {
-
     private final ChatStreamService chatStreamService;
 
     public ChatController(ChatStreamService chatStreamService) {
@@ -343,123 +177,17 @@ public class ChatController {
 }
 ```
 
-Service 负责把模型或 Agent 回调转成 SSE：
-
-```java
-@Service
-public class ChatStreamService {
-
-    private final SseWriter sseWriter;
-    private final AgentRunner agentRunner;
-
-    public ChatStreamService(SseWriter sseWriter, AgentRunner agentRunner) {
-        this.sseWriter = sseWriter;
-        this.agentRunner = agentRunner;
-    }
-
-    public void stream(ChatRequest request, PrintWriter writer) throws IOException {
-        ScheduledExecutorService heartbeatExecutor = Executors.newSingleThreadScheduledExecutor();
-
-        heartbeatExecutor.scheduleAtFixedRate(
-                () -> sseWriter.writeHeartbeat(writer),
-                15,
-                15,
-                TimeUnit.SECONDS
-        );
-
-        try {
-            sseWriter.writeEvent(writer, "message_start", Map.of(
-                    "messageId", UUID.randomUUID().toString()
-            ));
-
-            agentRunner.run(request, new AgentStreamListener() {
-                @Override
-                public void onToken(String token) {
-                    safeWrite(writer, "delta", Map.of("text", token));
-                }
-
-                @Override
-                public void onStatus(String phase) {
-                    safeWrite(writer, "status", Map.of("phase", phase));
-                }
-
-                @Override
-                public void onToolStart(String toolCallId, String toolName) {
-                    safeWrite(writer, "tool_start", Map.of(
-                            "toolCallId", toolCallId,
-                            "toolName", toolName
-                    ));
-                }
-
-                @Override
-                public void onToolResult(String toolCallId, String output) {
-                    safeWrite(writer, "tool_result", Map.of(
-                            "toolCallId", toolCallId,
-                            "output", output
-                    ));
-                }
-            });
-
-            sseWriter.writeEvent(writer, "done", Map.of());
-        } catch (Exception exception) {
-            sseWriter.writeEvent(writer, "error", Map.of(
-                    "message", exception.getMessage()
-            ));
-        } finally {
-            heartbeatExecutor.shutdownNow();
-        }
-    }
-
-    private void safeWrite(PrintWriter writer, String event, Object data) {
-        try {
-            sseWriter.writeEvent(writer, event, data);
-        } catch (IOException ignored) {
-        }
-    }
-}
-```
-
-`AgentRunner` 不要依赖 HTTP，它只暴露流式回调：
-
-```java
-public interface AgentStreamListener {
-    void onToken(String token);
-    void onStatus(String phase);
-    void onToolStart(String toolCallId, String toolName);
-    void onToolResult(String toolCallId, String output);
-}
-```
-
-```java
-public interface AgentRunner {
-    void run(ChatRequest request, AgentStreamListener listener);
-}
-```
-
-这样模型层、Agent 层、Web 层是分开的：
-
-- 模型 SDK 负责产生 token。
-- `AgentRunner` 负责把 token、工具调用、状态变化转成回调。
-- `ChatStreamService` 负责把回调写成 SSE。
-- Controller 只负责请求和响应头。
-
-## 如果用 `SseEmitter`
-
-`SseEmitter` 更适合事件驱动式推送，代码会更像 Spring MVC：
+如果你更偏好异步非阻塞的 Spring MVC 风格（不想让 Tomcat 工作线程一直挂在流上），可以使用 **`SseEmitter`**：
 
 ```java
 @PostMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
 public SseEmitter stream(@RequestBody ChatRequest request) {
-    SseEmitter emitter = new SseEmitter(0L);
+    SseEmitter emitter = new SseEmitter(0L); // 0L 表示不设默认 30 秒超时
 
     taskExecutor.execute(() -> {
         try {
-            emitter.send(SseEmitter.event()
-                    .name("delta")
-                    .data(Map.of("text", "hello")));
-            emitter.send(SseEmitter.event()
-                    .name("done")
-                    .data(Map.of()));
+            emitter.send(SseEmitter.event().name("delta").data(Map.of("text", "hello")));
+            emitter.send(SseEmitter.event().name("done").data(Map.of()));
             emitter.complete();
         } catch (Exception exception) {
             emitter.completeWithError(exception);
@@ -470,11 +198,11 @@ public SseEmitter stream(@RequestBody ChatRequest request) {
 }
 ```
 
-它的优点是不用自己拼 `event:` 和 `data:`；缺点是遇到复杂心跳、代理问题、底层输出控制时没有直接写流直观。
+`SseEmitter` 底层借助 Servlet 3.0+ 的异步上下文（`AsyncContext`），能立刻释放 Tomcat HTTP 线程，把推送交给独立线程池 `taskExecutor`，也不用自己手拼 `event:` 和 `data:` 文本；但在精细控制心跳、底层写入异常和代理兼容时，不如直接写响应流直观。
 
-## Nginx 配置
+## Nginx 代理层：为什么本地流式正常、一上线就卡成一整块？
 
-很多“不流式”的问题不是代码错，而是代理层缓冲了响应。
+生产环境 90% 的“SSE 不流式、憋半天一次性全蹦出来”问题，都不是业务代码写错了，而是**反向代理把响应缓冲了**。在 Nginx 里针对流式路由必须专门配齐这几项：
 
 ```nginx
 location /api/chat/stream {
@@ -487,65 +215,4 @@ location /api/chat/stream {
 }
 ```
 
-重点是：
-
-- `proxy_buffering off`：不要让 Nginx 攒够一批再吐给前端。
-- `proxy_read_timeout 3600s`：长任务不要被中途断开。
-- 后端响应头加 `X-Accel-Buffering: no`。
-
-## 常见坑
-
-### 1. 忘记空行
-
-SSE 事件必须用空行结束，否则前端会一直等这一帧结束。
-
-### 2. 写了但没 `flush`
-
-后端每次写完事件都要 `flush`，否则数据可能停在服务端缓冲区。
-
-### 3. 只推文本，不推事件类型
-
-只推 `data: 正在生成回答` 前期能跑，后面一加工具调用、状态、错误提示就会乱。
-
-### 4. 没有心跳
-
-长时间没有数据时，中间层可能断开连接。可以定期推：
-
-```text
-: ping
-
-```
-
-### 5. 没有 `done`
-
-不要让前端靠连接关闭猜测是否成功。正常结束时显式推：
-
-```text
-event: done
-data: {}
-
-```
-
-### 6. 错误只写日志
-
-流内异常最好先推给前端：
-
-```text
-event: error
-data: {"message":"模型服务暂时不可用"}
-
-```
-
-然后再关闭连接。
-
-## 什么时候不用 SSE
-
-下面这些更适合 WebSocket：
-
-- 双向高频互动
-- 客户端持续上报状态
-- 房间广播
-- 协同编辑
-- 游戏或白板同步
-
-SSE 不是 WebSocket 的替代品。它只是在"服务端持续向前端输出"这个场景里更简单。
+逐条解释每个指令的作用：`proxy_http_version 1.1` 和清空 `Connection` 头保证上游走 HTTP/1.1 长连接；**`proxy_buffering off`**（配合后端的 `X-Accel-Buffering: no`）关闭 Nginx 响应缓冲，让后端每 `flush` 一帧就立刻透传给浏览器；`chunked_transfer_encoding on` 开启分块传输；`proxy_read_timeout 3600s` 把默认 60 秒读超时拉长，避免慢思考模型或长耗时工具把连接提前掐死。

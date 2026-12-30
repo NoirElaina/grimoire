@@ -5,307 +5,76 @@ sidebarTitle: MyBatis 动态 SQL
 
 # MyBatis XML 动态 SQL
 
-> 动态 SQL 不是为了少写几行字符串，而是为了把复杂查询条件稳定、可读、可排查地表达出来。
+当查询条件随前端筛选动态变化、或者需要多表关联与复杂排序时，在 Java 里用 `StringBuilder` 拼 SQL 既丑陋又危险。MyBatis 的 XML 动态 SQL 底层通过 **OGNL 表达式**评估条件，在解析阶段构建一棵 `SqlNode` 语法树（`IfSqlNode`、`WhereSqlNode`、`ForEachSqlNode` 等），每次执行时由 `DynamicSqlSource` 动态拼装出最终的 `BoundSql`。掌握这套标签语法以及 `#{}` 与 `${}` 的底层本质，就能写出既安全又高性能的复杂查询。
 
-## `<if>`
+## 核心动态标签与防坑写法
 
-查询商品列表：
+### `<if>` 与 `<where>`：动态多条件查询
+
+`<where>` 标签本质上是一个特化的 `<trim>`，它只会在内部至少有一个条件成立时才自动输出 `WHERE` 关键字，并智能剔除开头多余的 `AND` 或 `OR`：
 
 ```xml
 <select id="selectPageByQuery" resultType="org.example.flashmart.product.dto.ProductListItemDO">
     select id, name, price, status, created_at
     from product
-    where deleted = 0
-    <if test="query.keyword != null and query.keyword != ''">
-        and name like concat('%', #{query.keyword}, '%')
-    </if>
-    <if test="query.status != null and query.status != ''">
-        and status = #{query.status}
-    </if>
-    <if test="query.categoryId != null">
-        and category_id = #{query.categoryId}
-    </if>
-    order by created_at desc
-</select>
-```
-
-Mapper：
-
-```java
-List<ProductListItemDO> selectPageByQuery(@Param("query") ProductPageQuery query);
-```
-
-如果参数是对象，XML 里用 `query.xxx` 更清楚。
-
-## `<where>`
-
-`<where>` 会自动补 `where`，并处理开头多余的 `and`。
-
-```xml
-<select id="selectByQuery" resultType="org.example.flashmart.product.entity.ProductDO">
-    select id, name, price, status
-    from product
     <where>
         deleted = 0
-        <if test="status != null">
-            and status = #{status}
+        <if test="query.keyword != null and query.keyword != ''">
+            and name like concat('%', #{query.keyword}, '%')
         </if>
-        <if test="categoryId != null">
-            and category_id = #{categoryId}
+        <if test="query.status != null and query.status != ''">
+            and status = #{query.status}
+        </if>
+        <if test="query.categoryId != null">
+            and category_id = #{query.categoryId}
         </if>
     </where>
+    order by created_at desc, id desc
 </select>
 ```
 
-注意：`<where>` 不会帮你设计索引，也不会阻止你查全表。
+需要注意的是，`<where>` 只是帮你修剪语法，**它不会阻止全表扫描**。如果所有 `<if>` 都不成立且没有固定过滤条件，最终生成的 SQL 就是无条件的 `select ... from product`。因此后台列表查询务必强制分页并限制最大 `pageSize`。
 
-如果没有任何条件且又没有固定条件，可能变成：
+### `<set>`：选择性字段更新
 
-```sql
-select ... from product
-```
-
-后台列表必须限制分页和最大 pageSize。
-
-## `<set>`
-
-更新部分字段：
+`<set>` 会自动补上 `SET` 关键字并剔除最后一个字段末尾多余的逗号。写动态更新时，末尾通常顺手带上 `updated_at = now()` 兜底（防止所有 `<if>` 均为空时语法报错），并强制要求带有明确的 `WHERE id = #{id}`（关键状态机变更还必须加上 `AND status = #{fromStatus}`）：
 
 ```xml
 <update id="updateSelective">
     update product
     <set>
-        <if test="name != null">
-            name = #{name},
-        </if>
-        <if test="price != null">
-            price = #{price},
-        </if>
-        <if test="status != null">
-            status = #{status},
-        </if>
+        <if test="name != null">name = #{name},</if>
+        <if test="price != null">price = #{price},</if>
+        <if test="status != null">status = #{status},</if>
         updated_at = now()
     </set>
     where id = #{id}
 </update>
 ```
 
-`<set>` 会处理末尾多余逗号。
+### `<foreach>`：`IN` 查询与批量插入
 
-更新要注意：
+`<foreach collection="ids" item="id" open="(" separator="," close=")">` 是拼装 `IN (...)` 和多行 `VALUES (...), (...)` 批量插入的主力标签。这里有一条**铁律**：Service 层在调用 Mapper 前**必须先拦截空集合**（`if (CollectionUtils.isEmpty(ids)) return List.of();`），绝不能让空集合进入 XML 拼出 `where id in ()` 直接导致 SQL 语法报错。大批量插入时还要按 500～1000 条分批提交，避免撑爆单条数据包大小。
 
-- `where id = #{id}` 必须有。
-- 更新前 Service 校验 id 不为空。
-- 重要状态更新要加旧状态条件。
+### `<choose>`、`<trim>` 与 `<sql>` 片段复用
 
-状态机更新：
+- **`<choose>` / `<when>` / `<otherwise>`**：等价于 Java 的 `if / else if / else`。典型场景是后台订单检索：前端传了精确 `orderNo` 就只按订单号走唯一索引；没传订单号但传了 `userId` 就按用户索引查；都没传才按时间范围查（XML 里记得把 `>=` 和 `<` 转义为 `&gt;=` 和 `&lt;`），避免多个低选择性条件堆在一起导致优化器选错索引。
+- **`<trim>`**：`<where>` 和 `<set>` 的底层通用版，通过 `prefix`、`prefixOverrides`、`suffix`、`suffixOverrides` 自定义前后缀修剪。
+- **`<sql id="BaseColumns">` 与 `<include refid="BaseColumns"/>`**：适合复用基础字段列表或固定租户过滤条件，但切忌过度拆分把一条完整查询切得支离破碎，牺牲可读性。
 
-```xml
-<update id="updateStatus">
-    update order_info
-    set status = #{toStatus},
-        updated_at = now()
-    where id = #{orderId}
-      and status = #{fromStatus}
-</update>
-```
+## `#{}` 与 `${}`：预编译机制与 SQL 注入防线
 
-## `<foreach>` 做 `in`
+几乎所有 MyBatis 安全漏洞都源于混用了 `#{}` 和 `${}`，理解它们交给 JDBC 驱动的不同形态就能一劳永逸：
 
-Mapper：
-
-```java
-List<ProductDO> selectByIds(@Param("ids") List<Long> ids);
-```
-
-XML：
-
-```xml
-<select id="selectByIds" resultType="org.example.flashmart.product.entity.ProductDO">
-    select id, name, price, status
-    from product
-    where id in
-    <foreach collection="ids" item="id" open="(" separator="," close=")">
-        #{id}
-    </foreach>
-</select>
-```
-
-Service 必须处理空集合：
-
-```java
-public List<ProductDO> listByIds(List<Long> ids) {
-    if (CollectionUtils.isEmpty(ids)) {
-        return List.of();
-    }
-    return productMapper.selectByIds(ids);
-}
-```
-
-不要让空集合拼成：
-
-```sql
-where id in ()
-```
-
-## `<foreach>` 批量插入
-
-```xml
-<insert id="insertBatch">
-    insert into product_image (product_id, image_url, sort_no, created_at)
-    values
-    <foreach collection="items" item="item" separator=",">
-        (#{item.productId}, #{item.imageUrl}, #{item.sortNo}, now())
-    </foreach>
-</insert>
-```
-
-批量插入注意：
-
-- 一次批量不要过大。
-- 列顺序和值顺序必须一致。
-- 空集合不要调用 Mapper。
-- 大批量可以按 500 或 1000 分批。
-
-## `<choose>`
-
-类似 `if / else if / else`。
-
-```xml
-<select id="selectOrderList" resultType="org.example.flashmart.order.dto.OrderListItemDO">
-    select id, order_no, user_id, status, created_at
-    from order_info
-    <where>
-        <choose>
-            <when test="query.orderNo != null and query.orderNo != ''">
-                order_no = #{query.orderNo}
-            </when>
-            <when test="query.userId != null">
-                user_id = #{query.userId}
-            </when>
-            <otherwise>
-                created_at &gt;= #{query.startTime}
-                and created_at &lt; #{query.endTime}
-            </otherwise>
-        </choose>
-    </where>
-    order by created_at desc
-</select>
-```
-
-适合：
-
-- 有订单号时按订单号精确查。
-- 没订单号时按用户查。
-- 再没有时按时间范围查。
-
-避免所有条件同时拼上导致索引选择很差。
-
-## `<trim>`
-
-`<trim>` 可以自定义去掉前缀/后缀。
-
-```xml
-<trim prefix="where" prefixOverrides="and |or ">
-    <if test="status != null">
-        and status = #{status}
-    </if>
-    <if test="userId != null">
-        and user_id = #{userId}
-    </if>
-</trim>
-```
-
-`<where>` 和 `<set>` 本质上就是常用 trim 场景。
-
-## SQL 片段复用
-
-字段列表：
-
-```xml
-<sql id="BaseColumns">
-    id, name, price, status, created_at, updated_at
-</sql>
-
-<select id="selectById" resultType="org.example.flashmart.product.entity.ProductDO">
-    select
-    <include refid="BaseColumns"/>
-    from product
-    where id = #{productId}
-</select>
-```
-
-注意：
-
-- 复用片段不要过度抽象。
-- 不要把整个复杂查询拆成到处 include，看起来反而更难读。
-- 字段片段、固定过滤条件比较适合复用。
-
-## `#{}` 和 `${}`：预编译的本质区别
-
-防注入之前，先把这两个的底层搞清楚——动态 SQL 的安全问题几乎都根源于此。
-
-**`#{}` 是预编译占位符**。MyBatis 解析时把 `#{}` 替换成 JDBC 的 `?`，生成一条带占位符的 SQL 交给 `PreparedStatement` 预编译，参数后续通过 `setXxx` 单独传入：
-
-```xml
-select * from product where name = #{name} and status = #{status}
-```
-
-发给数据库的是：
-
-```sql
--- 先预编译这条（结构固定，? 是占位符）
-select * from product where name = ? and status = ?
--- 再单独传参：name = "iphone'; drop table product; --", status = "ON"
-```
-
-参数是作为**数据**绑定进去的，不参与 SQL 解析。哪怕值里带引号、分号、`drop table`，也只会被当成一个普通字符串值去匹配，**结构不会被改变**，所以天然防注入。同时预编译的执行计划可被复用，性能也更好。
-
-**`${}` 是字符串直接拼接**。MyBatis 在生成 SQL 阶段就把 `${}` 的内容原样拼进 SQL 文本，再整体交给数据库：
-
-```xml
-select * from product where name = '${name}'
-```
-
-如果 `name = "x' or '1'='1"`，拼出来就是：
-
-```sql
-select * from product where name = 'x' or '1'='1'   -- 条件恒真，注入成功
-```
-
-`${}` 等于把用户输入直接当 SQL 代码，所以**绝不能用 `${}` 接收任何外部可控的值**。
-
-两者的区别：
-
-| | `#{}` | `${}` |
+| 对比维度 | `#{}` | `${}` |
 | --- | --- | --- |
-| 本质 | 预编译占位符 `?` | 字符串拼接 |
-| 参数角色 | 数据（setXxx 绑定） | SQL 文本的一部分 |
-| SQL 注入 | 天然防御 | 有风险 |
-| 执行计划 | 可复用 | 难复用 |
-| 适用 | 99% 的参数 | 只用于表名、列名、排序方向等结构性、且经过白名单的片段 |
+| 底层实现 | 替换为 JDBC `PreparedStatement` 占位符 `?` | 文本阶段直接字符串拼接进 SQL |
+| 参数角色 | 独立作为**数据**通过 `setXxx()` 绑定 | 成为 **SQL 语法结构**的一部分 |
+| SQL 注入防护 | 天然免疫（参数里的引号、分号、`drop table` 均按字面值匹配） | **极高注入风险**（用户输入可直接篡改条件或执行多语句） |
+| 数据库执行计划 | 结构固定，可复用预编译缓存 | 每次拼接文本不同，难以复用 |
+| 适用场景 | 99% 的普通查询值与写入值 | 仅限 JDBC 不支持占位符的表名、列名、排序方向，且**必须经过服务端白名单校验** |
 
-`${}` 唯一合理的用途是**值不能用占位符的地方**——比如动态表名、动态排序字段，因为 `order by ?` 这种 JDBC 不支持。但前提是这些值必须经过服务端白名单校验，绝不能直接来自前端（见下文）。
-
-## 动态排序
-
-排序字段不能直接信前端。
-
-错误：
-
-```xml
-order by ${sortField} ${sortDirection}
-```
-
-如果前端传：
-
-```text
-id desc; drop table product
-```
-
-就有注入风险。
-
-正确做法：Service 白名单转换。
+以动态排序为例，如果直接把前端传来的 `sortField` 丢进 `order by ${sortField} ${sortDirection}`，攻击者只要传 `id desc; drop table product` 就可能直接注入。正确做法是在 Service 层用白名单 `switch` 或不可变 `Map` 强校验映射：
 
 ```java
 public ProductPageQuery normalize(ProductPageRequest request) {
@@ -314,88 +83,15 @@ public ProductPageQuery normalize(ProductPageRequest request) {
         case "price" -> "price";
         default -> throw new BizException(ErrorCode.PARAM_INVALID);
     };
-
     String sortDirection = "asc".equalsIgnoreCase(request.sortDirection()) ? "asc" : "desc";
     return new ProductPageQuery(request.keyword(), request.status(), sortColumn, sortDirection);
 }
 ```
 
-XML：
+只有经过服务端白名单转换后的列名和方向，才允许进入 XML 的 `order by ${query.sortColumn} ${query.sortDirection}`。
 
-```xml
-order by ${query.sortColumn} ${query.sortDirection}
-```
+## 稳定分页排序与动态 SQL 排查
 
-只有白名单处理后的字段才能进 `${}`。
+写分页查询时，一个极易忽略的细节是**排序稳定性**。如果只写 `order by created_at desc`，当多条记录的 `created_at` 时间戳完全相同时，MySQL 在不同页之间可能返回不稳定顺序，导致翻页时数据重复出现或漏掉。加上主键作为第二排序字段（`order by created_at desc, id desc`）即可彻底消除分页漂移。而面对 `limit 100000, 20` 这类深分页慢查询，则需要改用游标分页（记录上一页最后一条的 `(created_at, id)`）或延迟关联（先走覆盖索引查出 20 个主键 ID 再回表）。
 
-## 分页查询
-
-分页要稳定排序：
-
-```xml
-<select id="selectPageByQuery" resultType="org.example.flashmart.product.dto.ProductListItemDO">
-    select id, name, price, status, created_at
-    from product
-    <where>
-        deleted = 0
-        <if test="query.status != null">
-            and status = #{query.status}
-        </if>
-    </where>
-    order by created_at desc, id desc
-    limit #{query.offset}, #{query.pageSize}
-</select>
-```
-
-如果只按 `created_at` 排序，时间相同的数据可能分页漂移。加 `id` 作为第二排序字段更稳定。
-
-深分页要考虑：
-
-```sql
-select id
-from product
-where deleted = 0
-order by created_at desc, id desc
-limit 100000, 20;
-```
-
-这种会很慢。可改成游标分页或先查 ID 再回表。
-
-## 动态 SQL 排查
-
-打开 MyBatis 日志：
-
-```yaml
-mybatis:
-  configuration:
-    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
-```
-
-或者用日志系统输出 SQL。
-
-排查步骤：
-
-```text
-1. 打印最终 SQL
-2. 拿参数到数据库里执行
-3. explain 看索引
-4. 检查动态条件是否少拼/多拼
-5. 检查集合是否为空
-6. 检查排序字段是否白名单
-```
-
-## 去空话检查
-
-- [ ] 可选条件用 `<if>`，不是 Java 里拼字符串。
-- [ ] 多条件查询用 `<where>` 避免多余 `and`。
-- [ ] 更新部分字段用 `<set>`。
-- [ ] `in` 查询空集合在 Service 直接返回。
-- [ ] `${}` 只接收白名单字段。
-- [ ] 能讲清 `#{}` 是预编译占位符、`${}` 是字符串拼接，以及为什么前者防注入。
-- [ ] 分页有稳定排序。
-- [ ] 复杂动态 SQL 能拿最终 SQL 去数据库验证。
-
-## 参考
-
-- [MyBatis Dynamic SQL How it Works](https://mybatis.org/mybatis-dynamic-sql/docs/howItWorks.html)
-- [MyBatis Java API](https://mybatis.org/mybatis-3/java-api.html)
+当动态 SQL 行为不符合预期或性能变慢时，本地可以临时开启 MyBatis SQL 日志（`log-impl: org.apache.ibatis.logging.stdout.StdOutImpl` 或将对应 Mapper 包的日志级别调到 `DEBUG`），拿到最终拼装出的真实 SQL 和参数，直接贴进数据库执行 `EXPLAIN` 核对索引命中情况，同时检查动态 `<if>` 是否少拼条件、集合是否判空、`${}` 是否严格白名单化。更多与 MyBatis 基础映射和 [MyBatis-Plus](/notes/java-backend/mybatis-plus) 的配合细节，可结合 [MyBatis 核心地基](/notes/java-backend/mybatis-core) 一起对照。

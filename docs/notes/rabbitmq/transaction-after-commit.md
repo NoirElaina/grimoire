@@ -5,341 +5,68 @@ sidebarTitle: 事务同步与 MQ
 
 # Spring 事务同步与 MQ
 
-> 这篇不是只讲 `afterCommit`，而是借“订单创建后发 MQ”这个场景，把 Spring 事务同步、事务事件、事务后副作用和可靠消息边界串起来。
-
-## 典型场景
-
-这些都属于“事务后副作用”：
-
-- 订单创建成功后发送 MQ。
-- 商品更新成功后删除 Redis 缓存。
-- 支付成功后通知第三方系统。
-- 用户注册成功后发送短信或邮件。
-- 数据提交后通过 WebSocket / SSE 通知前端。
-- 事务完成后记录非核心审计日志。
-
-共同点：
-
-```text
-它们依赖数据库提交结果，但本身不属于数据库事务。
-```
-
-所以不能随手写在事务中间。
-
-## 代码
-
-```java
-// 事务提交后发送订单创建事件，避免订单回滚但 MQ 消息已经发出。
-OrderCreatedEvent event = new OrderCreatedEvent(
-    UUID.randomUUID().toString(),
-    order.getId(),
-    order.getOrderNo(),
-    userId,
-    LocalDateTime.now()
-);
-
-TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-    @Override
-    public void afterCommit() {
-        rabbitTemplate.convertAndSend(
-            RabbitMqConfig.ORDER_EXCHANGE,
-            RabbitMqConfig.ORDER_CREATED_ROUTING_KEY,
-            event
-        );
-    }
-});
-```
-
-这段代码只是 `afterCommit` 的一个例子。真正要理解的是：Spring 事务有一组生命周期回调，不同回调适合不同事情。
-
-## 它在解决什么
-
-如果在事务方法里直接发 MQ：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public Long createOrder(Long userId) {
-    Order order = orderRepository.save(...);
-
-    rabbitTemplate.convertAndSend(
-        RabbitMqConfig.ORDER_EXCHANGE,
-        RabbitMqConfig.ORDER_CREATED_ROUTING_KEY,
-        event
-    );
-
-    // 后面代码抛异常，数据库事务回滚
-    throw new RuntimeException("create order failed");
-}
-```
-
-会出现一种很尴尬的情况：
-
-```text
-MQ 消息已经发出
-但订单事务回滚了
-消费者收到 orderId 后去查库，发现订单不存在
-```
-
-这就是典型的“本地事务和外部副作用不一致”。
-
-MQ、Redis、HTTP 调用都不受数据库事务控制。数据库回滚，不会把已经发出去的消息撤回来。
-
-## `afterCommit` 做了什么
-
-`TransactionSynchronizationManager.registerSynchronization(...)` 可以注册事务同步回调。
-
-其中 `afterCommit()` 会在当前事务真正提交成功之后执行：
-
-```text
-开始事务
-  -> insert order
-  -> update stock
-  -> 注册 afterCommit 回调
-提交事务成功
-  -> 执行 afterCommit
-  -> 发送 MQ
-```
-
-如果事务回滚：
-
-```text
-开始事务
-  -> insert order
-  -> 注册 afterCommit 回调
-发生异常
-回滚事务
-  -> afterCommit 不执行
-  -> MQ 不发送
-```
-
-所以它至少能保证：
-
-```text
-数据库没提交成功，就不发送订单创建消息。
-```
-
-## 事务同步有哪些回调
-
-`afterCommit` 只是事务同步回调里的一个点。
-
-常见回调：
-
-| 回调 | 什么时候触发 | 常见用途 |
-| --- | --- | --- |
-| `beforeCommit` | 事务提交前 | 提交前做最后检查，不适合发 MQ |
-| `beforeCompletion` | 事务完成前，不管提交还是回滚都会走 | 清理提交前资源 |
-| `afterCommit` | 事务成功提交后 | 发 MQ、删缓存、发领域事件、调非核心外部通知 |
-| `afterCompletion` | 事务完成后，提交或回滚都会走 | 根据状态统一清理资源、打日志 |
-| `savepoint` | 创建嵌套事务保存点时 | 嵌套事务相关，普通业务少用 |
-| `savepointRollback` | 回滚到保存点时 | 嵌套事务相关，普通业务少用 |
-
-最常用的是：
-
-```text
-beforeCommit
-afterCommit
-afterRollback 语义通常通过 afterCompletion(STATUS_ROLLED_BACK) 处理
-afterCompletion
-```
-
-如果只关心“事务成功后做某事”，用 `afterCommit`。
-
-如果还想知道最终是提交还是回滚，用 `afterCompletion`。
-
-## 生命周期顺序
-
-一次正常提交大致是：
-
-```text
-开启事务
-  -> 执行业务 SQL
-  -> registerSynchronization
-  -> beforeCommit
-  -> beforeCompletion
-  -> 数据库 commit
-  -> afterCommit
-  -> afterCompletion(STATUS_COMMITTED)
-```
-
-一次回滚大致是：
-
-```text
-开启事务
-  -> 执行业务 SQL
-  -> registerSynchronization
-  -> 发生异常 / 标记 rollback-only
-  -> beforeCompletion
-  -> 数据库 rollback
-  -> afterCompletion(STATUS_ROLLED_BACK)
-```
-
-注意：
-
-- 回滚时不会执行 `afterCommit`。
-- `beforeCompletion` 不管提交还是回滚都可能执行。
-- `afterCompletion` 可以拿到最终状态。
-- 外部动作如果必须等数据真实提交后才能做，放 `afterCommit` 或 `AFTER_COMMIT` 事件。
-
-## `beforeCommit` 能做什么
-
-`beforeCommit` 是提交前回调：
-
-```java
-TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-    @Override
-    public void beforeCommit(boolean readOnly) {
-        log.info("before commit, readOnly={}", readOnly);
-    }
-});
-```
-
-适合：
-
-- 提交前做轻量检查。
-- ORM 场景下提交前 flush。
-- 记录“准备提交”的日志。
-
-不适合：
-
-- 发 MQ。
-- 删除缓存。
-- 调第三方接口。
-
-原因很简单：`beforeCommit` 执行后，数据库仍然可能提交失败或回滚。
-
-如果你在 `beforeCommit` 发了 MQ，仍然可能出现：
-
-```text
-MQ 已发出
-数据库提交失败
-```
-
-所以 `beforeCommit` 不是“安全发送外部副作用”的时机。
-
-## `afterCompletion` 怎么用
-
-`afterCompletion` 会带事务最终状态：
-
-```java
-TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-    @Override
-    public void afterCompletion(int status) {
-        if (status == STATUS_COMMITTED) {
-            log.info("order transaction committed, orderId={}", order.getId());
-            return;
-        }
-
-        if (status == STATUS_ROLLED_BACK) {
-            log.warn("order transaction rolled back, orderNo={}", order.getOrderNo());
-            return;
-        }
-
-        log.warn("order transaction completed with unknown status, orderNo={}", order.getOrderNo());
-    }
-});
-```
-
-适合：
-
-- 记录事务最终状态。
-- 清理 ThreadLocal / 临时资源。
-- 回滚时做非事务资源补偿。
-
-不适合：
-
-- 在回滚后再乱改数据库状态。
-- 在里面写大量业务分支。
-- 用它替代真正的事务边界。
-
-## 哪些动作适合事务后做
-
-数据库事务提交后再做的动作，一般叫“事务后副作用”。
-
-常见有：
-
-| 动作 | 为什么放事务后 |
-| --- | --- |
-| 发送 MQ | 避免事务回滚但消息已发 |
-| 删除 Redis 缓存 | 避免事务回滚但缓存已删 |
-| 发送 WebSocket / SSE 通知 | 避免通知了不存在的数据 |
-| 调第三方通知接口 | 避免外部系统看到未提交状态 |
-| 发布 Spring 应用事件 | 避免监听器读到未提交数据 |
-| 写非核心审计日志 | 不阻塞主事务 |
-
-不适合放在事务后回调里的：
-
-- 核心数据库写入。
-- 必须和主事务一起提交的数据。
-- 长时间阻塞的外部调用。
-- 失败后没有补偿方案的重要动作。
-
-`afterCommit` 适合“事务成功后触发”，不适合承载复杂业务流程。
-
-## 更完整的写法
-
-放在 Service 事务方法里：
-
-```java
-@Service
-public class OrderServiceImpl implements OrderService {
-
-    private final OrderRepository orderRepository;
-    private final RabbitTemplate rabbitTemplate;
-
-    public OrderServiceImpl(OrderRepository orderRepository,
-                            RabbitTemplate rabbitTemplate) {
-        this.orderRepository = orderRepository;
-        this.rabbitTemplate = rabbitTemplate;
-    }
-
-    @Override
-    @Transactional(rollbackFor = Exception.class)
-    public Long createOrder(Long userId, CreateOrderCommand command) {
-        Order order = orderRepository.create(userId, command);
-
-        OrderCreatedEvent event = new OrderCreatedEvent(
-            UUID.randomUUID().toString(),
-            order.getId(),
-            order.getOrderNo(),
-            userId,
-            LocalDateTime.now()
-        );
-
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                rabbitTemplate.convertAndSend(
-                    RabbitMqConfig.ORDER_EXCHANGE,
-                    RabbitMqConfig.ORDER_CREATED_ROUTING_KEY,
-                    event
-                );
-            }
-        });
-
-        return order.getId();
-    }
-}
-```
-
-注意：这段代码必须在事务上下文里注册才有意义。
-
-## 先判断有没有事务
-
-如果当前方法没有事务，直接调用：
-
-```java
-TransactionSynchronizationManager.registerSynchronization(...)
-```
-
-可能会报错或行为不符合预期。
-
-可以封装一个工具：
+在后端业务里，有一大类动作被称为**“事务后副作用”**：订单落库后发 MQ、商品更新后删 Redis 缓存、支付成功后通知第三方、注册后发短信/邮件、通过 WebSocket/SSE 推前端，或记录非核心审计日志。
+
+它们的共同特点是：**结果强依赖数据库事务是否提交成功，但动作本身不在数据库 ACID 事务的管控范围内。** 数据库回滚时，绝不可能把已经飞出去的 MQ 消息或已经删掉的缓存撤回来。
+
+## 为什么事务中间不能直接发 MQ？
+
+如果在 `@Transactional` 方法体中间调用 `rabbitTemplate.convertAndSend(...)`，会同时埋下两颗雷：
+1. **幽灵消息**：发完 MQ 后，后面某行代码（如扣库存、写明细）抛了异常导致整个数据库事务回滚，但 MQ 消息早已进入 Broker；消费者拿着 `orderId` 去查库，查不到记录直接报错。
+2. **事务可见性竞态**：就算后面不抛异常，只要方法还没退出 AOP 代理，MySQL 还没执行真正的 `COMMIT`。在默认的 `READ COMMITTED` / `REPEATABLE READ` 隔离级别下，手快的消费者在几毫秒内就收到消息去查库，因为未提交数据对其他连接不可见，照样查不到订单。
+
+## 底层原理：Spring 是怎么精准卡住“事务提交后”这个时间点的？
+
+Spring 声明式事务的底层核心由三个类协同完成：
+
+<NoteTree :nodes="[
+  {
+    name: 'TransactionInterceptor（AOP 拦截器）',
+    tag: '代理入口',
+    note: '拦截带 @Transactional 的方法，调用 PlatformTransactionManager 开启事务、执行目标方法，并在返回或抛异常后决定提交还是回滚'
+  },
+  {
+    name: 'AbstractPlatformTransactionManager',
+    tag: '事务模板骨架',
+    note: '在 processCommit() 里严格按序执行：triggerBeforeCommit() -> triggerBeforeCompletion() -> 真正调用 JDBC Connection.commit() -> triggerAfterCommit() -> triggerAfterCompletion()'
+  },
+  {
+    name: 'TransactionSynchronizationManager',
+    tag: 'ThreadLocal 上下文容器',
+    note: '内部维护 NamedThreadLocal<Set<TransactionSynchronization>>，把当前线程正在进行的事务和用户注册的所有回调对象绑定在一起；事务结束时自动清理防内存泄露'
+  }
+]" />
+
+当你调用 `TransactionSynchronizationManager.registerSynchronization(...)` 传入一个 **`TransactionSynchronization`** 接口实现时，其实只是把你的回调对象塞进了当前线程的 `ThreadLocal` 集合里。真正的触发权在 `AbstractPlatformTransactionManager` 手里：
+
+<NoteFlow :steps="[
+  { title: '1. 开启事务并执行业务 SQL', desc: 'DataSourceTransactionManager 获取 JDBC Connection 并关闭 autoCommit，把连接和同步集合绑定到当前线程的 ThreadLocal。' },
+  { title: '2. 正常提交分支（COMMIT）', tag: 'processCommit()', items: ['beforeCommit(readOnly)：数据库 COMMIT 前最后一道钩子；若此处抛异常会直接打断提交并触发回滚，绝不能在这里发 MQ 或删缓存', 'beforeCompletion()：无论提交还是回滚都会在动作前执行，用于清理临时资源', 'JDBC Connection.commit()：数据库事务真正落盘，数据对其他连接可见', 'afterCommit()：此时数据 100% 已提交，安全触发发 MQ、删缓存等外部副作用', 'afterCompletion(STATUS_COMMITTED)：事务收尾，清理 ThreadLocal'] },
+  { title: '3. 异常回滚分支（ROLLBACK）', tag: 'processRollback()', items: ['业务抛异常或事务被标记为 rollback-only', '直接跳过 beforeCommit 与 afterCommit（MQ 根本不会发出）', 'beforeCompletion() -> JDBC Connection.rollback()', 'afterCompletion(STATUS_ROLLED_BACK)：可在此感知回滚状态做日志或非事务补偿'] }
+]" />
+
+### `TransactionSynchronization` 各回调方法职责速查
+
+| 回调方法 | 触发时机 | 适合场景 | 禁忌 |
+| :--- | :--- | :--- | :--- |
+| `beforeCommit(boolean readOnly)` | DB `COMMIT` 前 | 轻量校验、JPA/Hibernate 手动 flush、预提交日志 | **禁发 MQ / 禁删缓存 / 禁调外部接口** |
+| `beforeCompletion()` | 提交或回滚前 | 释放提交前的临时上下文资源 | 依赖提交结果的动作 |
+| `afterCommit()` | DB `COMMIT` 成功后 | **发 MQ、删缓存、推 WebSocket/SSE、发领域事件** | 核心 DB 写入、长时间阻塞调用 |
+| `afterCompletion(int status)` | 事务彻底完成后 | 根据 `STATUS_COMMITTED` / `STATUS_ROLLED_BACK` / `STATUS_UNKNOWN` 打日志、清理 ThreadLocal、回滚补偿 | 替代真正的事务边界 |
+| `savepoint` / `savepointRollback` | 嵌套事务保存点 | `PROPAGATION_NESTED` 精细控制（常规业务极少用） | — |
+
+## 两种工程写法与核心类解析
+
+### 写法一：直接注册 `TransactionSynchronization`（附安全工具封装）
+
+直接调 `TransactionSynchronizationManager.registerSynchronization(...)` 有个高频坑：如果当前线程**不在活跃事务里**（比如被人从非事务方法直接调用），会直接抛 `IllegalStateException: Transaction synchronization is not active`。
+
+工程里通常会封装一个 `TransactionAfterCommit` 工具类，先用 `isSynchronizationActive()` 检查当前线程是否存在活跃的事务同步器：有事务就挂到 `afterCommit()`，没事务就直接同步执行：
 
 ```java
 public final class TransactionAfterCommit {
 
-    private TransactionAfterCommit() {
-    }
+    private TransactionAfterCommit() {}
 
     public static void run(Runnable action) {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
@@ -351,69 +78,58 @@ public final class TransactionAfterCommit {
             });
             return;
         }
-
         action.run();
     }
 }
 ```
 
-使用：
-
-```java
-TransactionAfterCommit.run(() -> rabbitTemplate.convertAndSend(
-    RabbitMqConfig.ORDER_EXCHANGE,
-    RabbitMqConfig.ORDER_CREATED_ROUTING_KEY,
-    event
-));
-```
-
-这个工具表达的意思是：
-
-- 如果当前有事务：提交后执行。
-- 如果当前没事务：立即执行。
-
-## `@TransactionalEventListener`
-
-如果不想在业务方法里直接写 `TransactionSynchronizationManager`，可以用 Spring 的事务事件监听。
-
-先定义事件：
-
-```java
-public record OrderCreatedApplicationEvent(
-    String eventId,
-    Long orderId,
-    String orderNo,
-    Long userId,
-    LocalDateTime occurredAt
-) {
-}
-```
-
-事务方法里发布事件：
+在 `OrderServiceImpl` 的 `@Transactional` 方法里使用就非常清爽：
 
 ```java
 @Transactional(rollbackFor = Exception.class)
 public Long createOrder(Long userId, CreateOrderCommand command) {
     Order order = orderRepository.create(userId, command);
+    OrderCreatedEvent event = new OrderCreatedEvent(
+        UUID.randomUUID().toString(), order.getId(), order.getOrderNo(), userId, LocalDateTime.now()
+    );
 
-    applicationEventPublisher.publishEvent(new OrderCreatedApplicationEvent(
-        UUID.randomUUID().toString(),
-        order.getId(),
-        order.getOrderNo(),
-        userId,
-        LocalDateTime.now()
+    TransactionAfterCommit.run(() -> rabbitTemplate.convertAndSend(
+        RabbitMqConfig.ORDER_EXCHANGE,
+        RabbitMqConfig.ORDER_CREATED_ROUTING_KEY,
+        event
     ));
-
     return order.getId();
 }
 ```
 
-监听事务提交后事件：
+如果需要同时感知回滚状态（比如释放外部预占资源或记录失败审计），则重写 `afterCompletion(int status)`，用常量 `STATUS_COMMITTED` / `STATUS_ROLLED_BACK` 分支判断。
+
+### 写法二：解耦版 `@TransactionalEventListener`
+
+如果不想让订单 Service 直接依赖 `RabbitTemplate` 和底层事务管理器，可以用 Spring 的事件机制把业务和 MQ 解耦。这里涉及三个核心类/注解：
+- **`ApplicationEventPublisher`**：Spring 容器自带的事件发布器，业务方法在事务内调用 `publishEvent(event)` 把事件对象抛出去。
+- **`@TransactionalEventListener`**：标注在监听器方法上。底层由 **`TransactionalApplicationListenerMethodAdapter`** 拦截——当它发现当前线程存在活跃事务时，**不会立刻执行监听方法**，而是自动把自己包装成一个 `TransactionSynchronization` 注册进 `TransactionSynchronizationManager`，等到指定的 `TransactionPhase` 再真正回调。
+- **`TransactionPhase`（枚举）**：支持 `BEFORE_COMMIT`、`AFTER_COMMIT`（默认且最常用）、`AFTER_ROLLBACK`、`AFTER_COMPLETION` 四个阶段。
 
 ```java
+// 1. 领域事件 Record
+public record OrderCreatedApplicationEvent(
+    String eventId, Long orderId, String orderNo, Long userId, LocalDateTime occurredAt
+) {}
+
+// 2. 业务 Service：只管发事件，完全不知道 MQ 的存在
+@Transactional(rollbackFor = Exception.class)
+public Long createOrder(Long userId, CreateOrderCommand command) {
+    Order order = orderRepository.create(userId, command);
+    applicationEventPublisher.publishEvent(new OrderCreatedApplicationEvent(
+        UUID.randomUUID().toString(), order.getId(), order.getOrderNo(), userId, LocalDateTime.now()
+    ));
+    return order.getId();
+}
+
+// 3. 独立监听器：按阶段分别响应
 @Component
 public class OrderCreatedEventListener {
-
     private final RabbitTemplate rabbitTemplate;
 
     public OrderCreatedEventListener(RabbitTemplate rabbitTemplate) {
@@ -421,301 +137,42 @@ public class OrderCreatedEventListener {
     }
 
     @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-    public void handle(OrderCreatedApplicationEvent event) {
+    public void afterCommit(OrderCreatedApplicationEvent event) {
         rabbitTemplate.convertAndSend(
-            RabbitMqConfig.ORDER_EXCHANGE,
-            RabbitMqConfig.ORDER_CREATED_ROUTING_KEY,
-            event
+            RabbitMqConfig.ORDER_EXCHANGE, RabbitMqConfig.ORDER_CREATED_ROUTING_KEY, event
         );
     }
-}
-```
 
-`phase` 常见值：
-
-| phase | 含义 |
-| --- | --- |
-| `BEFORE_COMMIT` | 提交前处理 |
-| `AFTER_COMMIT` | 提交后处理，最常用 |
-| `AFTER_ROLLBACK` | 回滚后处理 |
-| `AFTER_COMPLETION` | 完成后处理，提交或回滚都会触发 |
-
-优点：
-
-- 业务方法更干净。
-- 事件发布和事件处理解耦。
-- 多个监听器可以订阅同一个事件。
-
-注意：
-
-- 默认没有事务时，监听器不会执行。
-- 如果希望没事务也执行，可以设置 `fallbackExecution = true`，但要慎用。
-
-```java
-@TransactionalEventListener(
-    phase = TransactionPhase.AFTER_COMMIT,
-    fallbackExecution = true
-)
-public void handle(OrderCreatedApplicationEvent event) {
-    // 没有事务时也会执行
-}
-```
-
-一般业务里不要随便开 `fallbackExecution`，否则“必须事务提交后执行”的语义会变弱。
-
-## 事务事件的其他 phase
-
-### `BEFORE_COMMIT`
-
-```java
-@TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
-public void beforeCommit(OrderCreatedApplicationEvent event) {
-    log.info("order will commit, orderId={}", event.orderId());
-}
-```
-
-适合提交前校验、日志、flush。
-
-不适合发 MQ，因为后面仍然可能提交失败。
-
-### `AFTER_COMMIT`
-
-```java
-@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
-public void afterCommit(OrderCreatedApplicationEvent event) {
-    rabbitTemplate.convertAndSend(
-        RabbitMqConfig.ORDER_EXCHANGE,
-        RabbitMqConfig.ORDER_CREATED_ROUTING_KEY,
-        event
-    );
-}
-```
-
-适合：
-
-- 发 MQ。
-- 删除缓存。
-- 发通知。
-- 触发异步任务。
-
-但要记住：它只能保证“事务提交后才执行”，不能保证“外部动作一定成功”。
-
-### `AFTER_ROLLBACK`
-
-```java
-@TransactionalEventListener(phase = TransactionPhase.AFTER_ROLLBACK)
-public void afterRollback(OrderCreatedApplicationEvent event) {
-    log.warn("order create rolled back, orderNo={}", event.orderNo());
-}
-```
-
-适合：
-
-- 记录回滚日志。
-- 释放外部预留资源。
-- 标记某些非事务状态需要补偿。
-
-不适合：
-
-- 再创建订单。
-- 再强行发送“订单创建成功”消息。
-
-### `AFTER_COMPLETION`
-
-```java
-@TransactionalEventListener(phase = TransactionPhase.AFTER_COMPLETION)
-public void afterCompletion(OrderCreatedApplicationEvent event) {
-    log.info("order transaction completed, eventId={}", event.eventId());
-}
-```
-
-它不区分提交还是回滚。如果业务需要知道状态，直接用 `TransactionSynchronization.afterCompletion(int status)` 更明确。
-
-## 异常边界
-
-这里特别容易误解。
-
-### `beforeCommit` 抛异常
-
-`beforeCommit` 还在提交前，如果抛异常，可能导致事务提交失败并回滚。
-
-所以 `beforeCommit` 里不要做不稳定外部调用。
-
-### `afterCommit` 抛异常
-
-`afterCommit` 发生在数据库提交成功之后。
-
-这时即使抛异常：
-
-```text
-数据库也不会因为它再回滚。
-```
-
-所以：
-
-```java
-@Override
-public void afterCommit() {
-    try {
-        rabbitTemplate.convertAndSend(...);
-    } catch (Exception exception) {
-        log.error("send mq after commit failed", exception);
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_ROLLBACK)
+    public void afterRollback(OrderCreatedApplicationEvent event) {
+        log.warn("order create rolled back, orderNo={}", event.orderNo());
     }
 }
 ```
 
-如果消息很重要，不能只靠 catch 打日志，要用 Outbox。
+::: warning `fallbackExecution` 的坑
+`@TransactionalEventListener` 默认 `fallbackExecution = false`——也就是说，如果发布事件的方法**没有开启事务**，监听器会**静默不执行**（连报错都没有，排障非常隐蔽）。虽然可以改成 `fallbackExecution = true` 让无事务时也执行，但业务里要慎用，避免弱化“必须事务提交后执行”的契约。
+:::
 
-### `afterCompletion` 抛异常
+## 三个必须吃透的边界陷阱
 
-它通常用于清理和记录，不要让这里的异常影响主流程。
+### 1. 异常边界：`afterCommit` 抛异常绝不会让数据库回滚
 
-推荐：
+因为 `afterCommit()` 执行时 JDBC 的 `Connection.commit()` 已经结束了，数据库早就落盘。如果 `afterCommit()` 里发 MQ 抛了异常，订单不会回滚，只会向调用方抛错（如果前面还有其他 `afterCommit` 回调，也可能受影响）。因此必须做好 `try-catch` 告警，核心消息则必须换 Outbox。
 
-```java
-try {
-    cleanup();
-} catch (Exception exception) {
-    log.warn("transaction cleanup failed", exception);
-}
-```
+### 2. 线程边界：异步子线程拿不到父线程的事务上下文
 
-## 线程边界
+因为 `TransactionSynchronizationManager` 底层是 `ThreadLocal`，如果在 `@Transactional` 方法里开 `CompletableFuture.runAsync(...)`，在子线程里注册同步回调会直接失效或报错。正确姿势是：**在事务主线程注册 `afterCommit()`，在回调里面再把发 MQ 扔给 `taskExecutor` 线程池异步执行**。
 
-Spring 声明式事务默认绑定在线程上。
+### 3. 传播行为边界：`Propagation.REQUIRES_NEW` 会提前触发
 
-所以这个写法有坑：
+如果内层方法标注了 `Propagation.REQUIRES_NEW`，Spring 会挂起外层事务、开启一条全新的独立数据库连接和同步器集合。内层方法一结束，内层事务就会立刻提交并触发它的 `afterCommit()` 发 MQ——此时就算外层事务随后抛异常回滚，内层数据和已经发出去的 MQ 也收不回来了。不清楚传播边界时不要随便套 `REQUIRES_NEW`。
 
-```java
-@Transactional(rollbackFor = Exception.class)
-public void createOrder() {
-    CompletableFuture.runAsync(() -> {
-        TransactionSynchronizationManager.registerSynchronization(...);
-    });
-}
-```
+## 为什么 `afterCommit` 只解决了一半问题？升级到 Outbox
 
-异步线程里通常拿不到当前事务上下文。
+`afterCommit` 保证了**“数据库回滚，MQ 绝不发”**，但它挡不住反向故障：**“数据库刚 `COMMIT` 成功，下一毫秒进程 OOM 崩溃、机器断电或 RabbitMQ 断网，`afterCommit` 里的消息彻底丢了”**。
 
-如果要异步：
-
-- 先在事务线程里注册 `afterCommit`。
-- 在 `afterCommit` 里把任务提交给线程池。
-- 或者写 Outbox，让后台任务异步发送。
-
-```java
-TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-    @Override
-    public void afterCommit() {
-        taskExecutor.execute(() -> rabbitTemplate.convertAndSend(...));
-    }
-});
-```
-
-注意：这样依然不等于可靠投递，只是把事务后动作异步化。
-
-## 事务传播的影响
-
-如果方法里有 `REQUIRES_NEW`，要特别注意“当前事务”到底是哪一个。
-
-例子：
-
-```java
-@Transactional(rollbackFor = Exception.class)
-public void outer() {
-    innerService.createOrderInNewTransaction();
-    throw new RuntimeException("outer rollback");
-}
-
-@Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
-public void createOrderInNewTransaction() {
-    orderRepository.create(...);
-    registerAfterCommitSendMq();
-}
-```
-
-这里内部事务 `REQUIRES_NEW` 可能已经提交并触发 MQ，外部事务再回滚也不会影响内部事务。
-
-所以看到事务同步时，要问：
-
-```text
-它注册在哪个事务上？
-这个事务什么时候提交？
-外层事务会不会再回滚？
-```
-
-普通业务里不清楚传播行为时，别随便套 `REQUIRES_NEW`。
-
-## `afterCommit` 和事务事件怎么选
-
-| 写法 | 适合场景 |
-| --- | --- |
-| `TransactionSynchronizationManager` | 当前方法里临时注册一个提交后动作 |
-| `@TransactionalEventListener` | 领域事件 / 应用事件，多个监听器订阅 |
-| Outbox | 重要消息，必须最终发出，可重试可追踪 |
-
-简单场景：
-
-```text
-afterCommit 就够
-```
-
-事件解耦：
-
-```text
-@TransactionalEventListener 更清楚
-```
-
-强可靠：
-
-```text
-Outbox
-```
-
-## 这不是最终可靠投递方案
-
-`afterCommit` 只解决一半问题。
-
-它解决了：
-
-```text
-订单回滚，但 MQ 已经发出
-```
-
-但没有解决：
-
-```text
-订单提交成功，但 afterCommit 里发送 MQ 失败
-```
-
-例如：
-
-- RabbitMQ 宕机。
-- 网络断开。
-- exchange 写错。
-- routing key 没绑定队列。
-- 应用提交事务后立刻崩溃，还没来得及发 MQ。
-
-所以它不是“可靠消息最终方案”，只是比事务内直接发更安全。
-
-## 可靠性更高的 Outbox
-
-如果订单创建消息很重要，推荐 Outbox 模式。
-
-流程：
-
-```text
-1. 开启数据库事务
-2. 写订单表
-3. 同一个事务写 outbox_event 表
-4. 提交事务
-5. 后台任务扫描未发送事件
-6. 发送 RabbitMQ
-7. publisher confirm 成功后标记 SENT
-8. 失败继续重试
-```
-
-表结构示例：
+对于不能丢的核心交易事件，生产标准解法是 **Outbox（本地消息表）模式**：利用关系型数据库自身的本地事务 ACID，把“写订单表”和“写 `outbox_event` 表”绑成同一个原子提交——要么一起成功，要么一起回滚；提交后由后台定时任务（或 Debezium CDC 监听 Binlog）异步扫描投递到 RabbitMQ，收到 Publisher Confirm 后再把状态更新为 `SENT`：
 
 ```sql
 create table outbox_event (
@@ -734,180 +191,10 @@ create table outbox_event (
 );
 ```
 
-业务事务里：
+### 方案选型对比与上下游配合
 
-```java
-@Transactional(rollbackFor = Exception.class)
-public Long createOrder(Long userId, CreateOrderCommand command) {
-    Order order = orderRepository.create(userId, command);
-
-    outboxEventRepository.save(OutboxEvent.orderCreated(
-        order.getId(),
-        order.getOrderNo(),
-        userId
-    ));
-
-    return order.getId();
-}
-```
-
-后台发送：
-
-```java
-public void publishPendingEvents() {
-    List<OutboxEvent> events = outboxEventRepository.findPendingEvents();
-    for (OutboxEvent event : events) {
-        rabbitTemplate.convertAndSend(
-            event.exchange(),
-            event.routingKey(),
-            event.payload(),
-            new CorrelationData(event.eventId())
-        );
-    }
-}
-```
-
-Outbox 的优势：
-
-- 订单和事件记录在同一个数据库事务里。
-- 应用崩溃后还能继续扫描补发。
-- 发送失败可以重试。
-- 可以记录发送次数和失败原因。
-
-## 和 publisher confirm 的关系
-
-`afterCommit` 关注：
-
-```text
-数据库提交后再发
-```
-
-publisher confirm 关注：
-
-```text
-消息有没有到达 RabbitMQ exchange
-```
-
-两者不是替代关系。
-
-更稳的组合：
-
-```text
-afterCommit / outbox
-  + publisher confirm
-  + returns callback
-  + 消费端幂等
-```
-
-如果只用 `afterCommit`，发送失败时你可能不知道。
-
-如果只用 confirm，但事务内直接发，仍然可能出现订单回滚、消息已发。
-
-## 和消费幂等的关系
-
-即使用了 `afterCommit`，消费者仍然必须幂等。
-
-原因：
-
-- RabbitMQ 可能重复投递。
-- 生产者可能重试发送。
-- Outbox 任务可能重复扫描。
-- 消费者处理完业务但 ack 前宕机，消息会重新投递。
-
-所以事件里要有稳定 ID：
-
-```java
-public record OrderCreatedEvent(
-    String eventId,
-    Long orderId,
-    String orderNo,
-    Long userId,
-    LocalDateTime occurredAt
-) {
-}
-```
-
-消费端用 `eventId` 或业务唯一键去重：
-
-```sql
-create unique index uk_event_consumer
-on mq_consume_log(event_id, consumer_name);
-```
-
-## 什么时候用 afterCommit 就够了
-
-适合：
-
-- 消息不是核心强可靠。
-- 丢一条可以靠人工或定时任务补偿。
-- 本地项目、练习项目、普通通知类消息。
-- 希望避免事务回滚后误发消息。
-
-不适合：
-
-- 支付成功事件。
-- 库存扣减事件。
-- 订单状态流转核心事件。
-- 必须确保每条消息最终发出去的场景。
-
-这些场景应该上 Outbox 或更完整的可靠消息方案。
-
-## 常见坑
-
-### 没有事务还注册 afterCommit
-
-没有事务时，`afterCommit` 没有“提交后”这个语义。要么保证方法有 `@Transactional`，要么封装工具判断 `isSynchronizationActive()`。
-
-### 在 `afterCommit` 里写复杂业务
-
-`afterCommit` 里只做外部副作用：
-
-- 发 MQ。
-- 删缓存。
-- 发事件。
-
-不要在里面再写一堆数据库事务逻辑。
-
-### 以为 afterCommit 能保证消息一定发成功
-
-不能。它只能保证事务提交后才执行发送动作，不保证 RabbitMQ 一定收到。
-
-### eventId 每次消费才生成
-
-eventId 要在生产事件时生成，并放进消息。消费者用它做幂等。
-
-### 发送失败没有日志
-
-至少要打日志：
-
-```java
-try {
-    rabbitTemplate.convertAndSend(...);
-} catch (Exception exception) {
-    log.error("send order created event failed, eventId={}, orderId={}",
-        event.eventId(),
-        event.orderId(),
-        exception
-    );
-}
-```
-
-如果消息重要，不要只打日志，要能重试。
-
-## 检查清单
-
-- [ ] 发送 MQ 的代码不在事务提交前直接执行。
-- [ ] `afterCommit` 注册发生在事务方法内。
-- [ ] 代码能处理没有事务的情况，或明确保证一定有事务。
-- [ ] 事件里有 `eventId`。
-- [ ] 发送失败有日志。
-- [ ] 重要消息有 Outbox 或补偿任务。
-- [ ] publisher confirm 和 returns callback 已配置。
-- [ ] 消费端有幂等。
-- [ ] 不在 `afterCommit` 里写复杂业务。
-
-## 参考
-
-- [Spring TransactionSynchronization](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/transaction/support/TransactionSynchronization.html)
-- [Spring TransactionSynchronizationManager](https://docs.spring.io/spring-framework/docs/current/javadoc-api/org/springframework/transaction/support/TransactionSynchronizationManager.html)
-- [RabbitMQ Publisher Confirms](https://www.rabbitmq.com/docs/confirms)
+| 方案 | 核心类 / 载体 | 适用场景 | 仍需配合的机制 |
+| :--- | :--- | :--- | :--- |
+| `TransactionSynchronizationManager` | `TransactionSynchronization` | 单方法轻量级副作用（删缓存、普通通知） | — |
+| `@TransactionalEventListener` | `ApplicationEventPublisher` | 领域事件解耦、一对多监听器 | 确认发布方处于活跃事务 |
+| **Outbox 本地消息表** | `outbox_event` 表 + 调度器/CDC | 核心订单、支付、资金事件（绝不能丢） | **Publisher Confirm + ReturnsCallback + 消费端幂等** |

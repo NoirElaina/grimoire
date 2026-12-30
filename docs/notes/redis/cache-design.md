@@ -5,52 +5,41 @@ sidebarTitle: 缓存设计总览
 
 # Redis 基础使用与缓存设计
 
-> Redis 笔记不要写成命令大全，重点是：什么时候用、key 怎么设计、TTL 怎么定、一致性怎么兜。
+用好 Redis 最关键的不是记住两百条命令，而是先回答五个架构问题：**哪些数据该进 Redis、key 怎么起名、TTL 怎么定、数据库和缓存怎么同步、高并发下怎么防打垮。**
 
-## 适合和不适合
+## 1. 什么该放 Redis，什么不该放
 
-| 场景 | 建议 |
-| --- | --- |
-| 高频读、低频写 | 适合缓存 |
-| 数据允许短暂不一致 | 适合缓存 |
-| 只需要短时间状态 | 适合 Redis |
-| 需要排序 TopN | 适合 `ZSet` |
-| 强一致余额、库存最终扣减 | 不要只靠 Redis |
-| 可靠消息、死信、重试、堆积治理 | 优先 MQ |
-| 大对象、长文本、文件内容 | 不适合 Redis |
-| 全量数据镜像 | 不适合 Redis |
+一句话划清职责：**Redis 扛热点读和短生命周期状态，MySQL 扛最终业务事实。**
 
-总的来说，Redis 扛热点和短状态，MySQL 扛最终事实。
+| 业务特征 | 建议 | 原因 |
+| :--- | :--- | :--- |
+| 高频读、低频写（商品详情、用户资料） | 适合缓存 | 命中率高，能挡掉绝大部分 DB 读压力 |
+| 允许秒级短暂不一致 | 适合缓存 | 缓存与 DB 之间天然存在同步窗口 |
+| 短生命周期状态（验证码、登录态、限流窗口） | 适合 Redis | TTL 自动清理，读写延迟亚毫秒级 |
+| 实时排序 TopN（热销榜、积分榜） | 适合 `ZSet` | 跳表结构天然维持有序 |
+| 强一致余额、库存最终扣减 | 绝不只靠 Redis | Redis 持久化与主从复制均可能丢最后一段数据 |
+| 可靠消息、死信、重试、堆积治理 | 优先 MQ | RabbitMQ / Kafka / RocketMQ 的投递语义和运维治理更成熟 |
+| 大对象、长文本、文件内容 | 不适合 | 占用宝贵内存，序列化、网络传输和删除都会阻塞单线程 |
+| 把整张业务表做全量镜像 | 不适合 | 成本高、同步链路复杂，违背缓存只存热数据的原则 |
 
-## 数据结构怎么选
+## 2. 八类数据结构怎么快速选型
 
-| 数据结构 | 典型用途 | 备注 |
-| --- | --- | --- |
-| `String` | 缓存 JSON、计数器、验证码、锁值 | 最常用，注意 value 不要太大 |
-| `Hash` | 用户对象字段、配置项、购物车 | 适合对象局部字段读写 |
-| `List` | 简单队列、最近记录 | 可靠消费不如 MQ |
-| `Set` | 去重、标签、关注集合 | 适合无序集合 |
-| `ZSet` | 排行榜、延迟任务、时间线 | score 设计要稳定 |
-| `Bitmap` | 签到、活跃标记 | 适合布尔状态 |
-| `HyperLogLog` | UV 粗略统计 | 有误差，不能当精准计数 |
-| `Stream` | 轻量消息流 | 有消费组，但复杂业务仍优先 MQ |
+| 数据结构 | 典型用途 | 使用注意点 |
+| :--- | :--- | :--- |
+| `String` | JSON 缓存、计数器、验证码、简单锁值 | 最通用，但单个 value 不要塞几 MB 大对象 |
+| `Hash` | 用户对象字段、配置项、购物车 | 适合按字段局部读写，但不能给单个 field 随手设常规 TTL（Redis 7.4+ 才支持 `HEXPIRE`） |
+| `List` | 最近浏览记录、简单队列 | 缺少完善的 ACK/死信机制，可靠消费不如 MQ |
+| `Set` | 收藏去重、标签集合、共同关注 | 无序去重，大集合别直接 `SMEMBERS` |
+| `ZSet` | 排行榜、延迟任务、滑动窗口限流 | `score` 语义要稳定，大榜单注意定期裁剪归档 |
+| `Bitmap` | 每日签到、活跃标记 | 极致省内存，仅适合布尔状态 |
+| `HyperLogLog` | 首页/活动 UV 粗略统计 | 标准误差约 0.81%，绝不能用于财务或精准计数 |
+| `Stream` | 轻量消息流与消费组 | 具备消费组和 `XACK`，但复杂业务路由仍优先 MQ |
 
-选型原则：
+选型遵循四条底线：能用简单结构就别套复杂结构；value 越大阻塞和主从同步风险越高；多步原子操作优先原生命令或 Lua；需要可靠消息流转就老老实实用 MQ。
 
-- 能用简单结构就不用复杂结构。
-- value 越大，序列化、网络传输、阻塞风险越高。
-- 需要原子操作时，优先用 Redis 原生命令或 Lua。
-- 需要可靠流程时，不要把 Redis 硬当 MQ。
+## 3. Key 命名规范与 Hash Tag
 
-## key 命名
-
-推荐格式：
-
-```text
-业务系统:模块:对象:标识
-```
-
-示例：
+统一格式：`业务系统:模块:对象:标识`。例如：
 
 ```text
 mall:user:profile:10001
@@ -60,15 +49,15 @@ mall:rate-limit:login:13800138000
 mall:rank:product-hot:20240601
 ```
 
-多租户：
+如果是多租户系统，并且在 **Redis Cluster** 下确实需要对同一租户的多个 key 执行 Lua 脚本或 `MGET` 原子操作，可以使用 `{}` **Hash Tag**：
 
 ```text
 mall:{tenant_001}:user:profile:10001
 ```
 
-Redis Cluster 里 `{}` 是 hash tag，同一 tag 的 key 会落到同一 slot。只有确实需要多 key 原子操作时再这么设计。
+Redis Cluster 计算 16384 个哈希槽（slot）时，只对 `{}` 里的 `tenant_001` 做 CRC16 取模，保证同租户的 key 落到同一个槽位和节点。注意不要滥用 Hash Tag，否则容易造成数据倾斜把单个分片打爆。
 
-Java 里不要到处手写字符串：
+在 Java 代码里，key 一定要收口到专用常量类，禁止散落在各个 Service 里手拼字符串：
 
 ```java
 public final class RedisKeys {
@@ -88,29 +77,21 @@ public final class RedisKeys {
 }
 ```
 
-key 设计检查：
+起名后顺手核对五点：是否带业务前缀、是否区分环境/租户、对象和 ID 是否清晰、能否一眼看出用途、是否避免把不可控的用户输入原样拼成长 key。
 
-- 是否包含业务前缀。
-- 是否包含租户 / 环境隔离。
-- 是否有明确对象和 ID。
-- 是否能从 key 看出用途。
-- 是否避免把用户输入原样拼成长 key。
+## 4. TTL 设计：过期时间是业务参数，不是拍脑袋填的数字
 
-## TTL 设计
-
-不要随手写一个过期时间。TTL 要按业务定：
-
-| 数据 | TTL 建议 |
-| --- | --- |
-| 验证码 | 3～5 分钟 |
+| 数据类型 | 常见 TTL 建议 |
+| :--- | :--- |
+| 短信/图形验证码 | 3～5 分钟 |
 | 登录失败计数 | 5～30 分钟 |
-| 用户基础信息缓存 | 5～30 分钟 |
+| 用户基础资料缓存 | 5～30 分钟 |
 | 商品详情缓存 | 5～60 分钟 |
-| 空值缓存 | 30 秒～5 分钟 |
-| 排行榜日榜 | 到当天结束后再多留一段 |
-| 分布式锁 | 按业务耗时设置，必须有过期 |
+| 防穿透空值缓存 | 30 秒～5 分钟 |
+| 排行榜日榜 | 当天结束后再多保留 1～3 天供查询与归档 |
+| 分布式锁 | 按业务耗时设置，**必须有过期时间**防死锁 |
 
-给缓存 TTL 加随机抖动，避免同一时间大量过期：
+批量预热或高频写入的缓存，一定要给 TTL 加随机抖动（Jitter），防止大批 key 在同一秒集体过期引发雪崩：
 
 ```java
 Duration ttl = Duration.ofMinutes(10)
@@ -118,59 +99,58 @@ Duration ttl = Duration.ofMinutes(10)
 redisTemplate.opsForValue().set(key, value, ttl);
 ```
 
-判断 key 是否应该永不过期：
+什么 key 能不过期？只有极少数基础字典配置可以长期驻留且必须配主动刷新机制；热点业务数据不建议永不过期；临时状态、锁、幂等 key、验证码**绝不允许无 TTL**。
 
-- 基础配置可以长期缓存，但要有主动刷新机制。
-- 热点业务数据不建议永久缓存。
-- 临时状态必须有 TTL。
-- 锁、幂等 key、验证码必须有 TTL。
+## 5. Cache Aside（旁路缓存）读写模式
 
-## Cache Aside 模式
+Cache Aside 是后端最主流的缓存模式，由应用程序自己协调 Redis 和 MySQL。
 
-最常用模式：应用自己维护缓存。
+### 读与写两条标准路径
 
-读流程：
+<NoteFlow :steps="[
+  {
+    title: '读路径（Read-Through by App）',
+    tag: '先查缓存',
+    items: [
+      '先查 Redis，命中则直接反序列化返回',
+      '未命中则回源查询 MySQL',
+      'MySQL 查到数据：回填 Redis 并设置带随机抖动的 TTL',
+      'MySQL 未查到数据：写入明确的空值标记（短 TTL）防止缓存穿透'
+    ]
+  },
+  {
+    title: '写路径（Write-DB then Evict）',
+    tag: '先写库再删缓存',
+    items: [
+      '开启数据库事务更新 MySQL',
+      '等待数据库事务 COMMIT 成功（TransactionSynchronization.afterCommit）',
+      '删除 Redis 对应 key，不直接覆盖写入新值',
+      '下一次读请求自然回源 MySQL 并回填最新缓存'
+    ]
+  }
+]" />
 
-```text
-1. 查 Redis
-2. 命中：直接返回
-3. 未命中：查 MySQL
-4. MySQL 查到：写 Redis，设置 TTL
-5. MySQL 未查到：写空值缓存，设置短 TTL
-```
+为什么写数据时宁愿**删缓存**而不是**更新缓存**？因为：第一，缓存对象往往聚合了多张表字段，局部更新容易漏字段；第二，两个并发写请求 A（旧）和 B（新）同时改库再写缓存，网络乱序极易导致 A 的旧值把 B 的新值覆盖掉；第三，很多冷数据改完之后根本没人马上读，直接删掉按需懒加载更省资源。
 
-写流程：
+### 读缓存与事务提交后删缓存代码示例
 
-```text
-1. 开事务更新 MySQL
-2. 事务提交成功
-3. 删除 Redis 缓存
-4. 下一次读取回源 MySQL 并回填
-```
-
-为什么常见做法是“删缓存”而不是“更新缓存”：
-
-- 更新缓存容易漏字段。
-- 多个写请求并发时，旧值可能覆盖新值。
-- 删除后重新加载更简单。
-- 缓存结构可能不是单表结构。
-
-## 缓存读取代码
-
-示例：
-
-```java
+::: code-group
+```java [读取与回填（StringRedisTemplate）]
 public UserProfileVO getUserProfile(Long userId) {
     String key = RedisKeys.userProfile(userId);
 
     String cached = stringRedisTemplate.opsForValue().get(key);
+    if ("__NULL__".equals(cached)) {
+        throw new BizException(ErrorCode.USER_NOT_FOUND);
+    }
     if (StringUtils.hasText(cached)) {
+        // 注意：反序列化异常时应主动删掉脏缓存，避免接口持续报错
         return json.readValue(cached, UserProfileVO.class);
     }
 
     UserEntity user = userMapper.selectById(userId);
     if (user == null) {
-        stringRedisTemplate.opsForValue().set(key, "{}", Duration.ofMinutes(1));
+        stringRedisTemplate.opsForValue().set(key, "__NULL__", Duration.ofMinutes(1));
         throw new BizException(ErrorCode.USER_NOT_FOUND);
     }
 
@@ -184,21 +164,13 @@ public UserProfileVO getUserProfile(Long userId) {
 }
 ```
 
-注意：
-
-- 空值缓存要用特殊标记，不要和真实空对象混淆。
-- 反序列化失败要删缓存，避免一直失败。
-- 热点缓存回源要加互斥或预热，避免同时打 DB。
-
-## 写入后删缓存
-
-事务提交后删除缓存更稳：
-
-```java
+```java [事务提交后删缓存（TransactionSynchronization）]
 @Transactional(rollbackFor = Exception.class)
 public void updateUserProfile(UpdateUserCommand command) {
     userMapper.updateProfile(command.userId(), command.nickname(), command.avatar());
 
+    // TransactionSynchronizationManager 基于当前线程 ThreadLocal 绑定事务回调
+    // 只有 MySQL 真正 COMMIT 后才会触发 afterCommit，事务回滚不会误删缓存
     TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
         @Override
         public void afterCommit() {
@@ -207,100 +179,39 @@ public void updateUserProfile(UpdateUserCommand command) {
     });
 }
 ```
+:::
 
-为什么不要在事务提交前删：
+为什么不能在 `@Transactional` 方法体里直接删缓存？因为事务尚未提交，一方面事务可能后续回滚导致白删；另一方面并发读请求会在提交前的窗口里查到 MySQL 旧值并回填进 Redis，造成持久脏数据。一致性要求更高时，可以同事务写 Outbox 发件箱表异步重试删缓存，或用 Canal/Debezium 订阅 Binlog 失效缓存。
 
-- 事务可能回滚，缓存已经删了。
-- 并发读可能在事务提交前回填旧数据。
-- 删除动作不是数据库事务的一部分。
+## 6. 穿透、击穿与雪崩速览
 
-一致性要求更高时：
+完整治理方案见 [Redis 缓存异常治理](/notes/redis/cache-problems)，这里先记住三个问题的核心对策：
 
-- 写数据库。
-- 写 outbox 事件。
-- 事务提交后异步删缓存。
-- 删除失败重试。
-- 必要时用 binlog / CDC 订阅删缓存。
+- **缓存穿透**（查根本不存在的数据，每次直穿 DB）：入口参数校验（拦掉 `id <= 0` 等非法请求）+ 空值缓存（短 TTL，使用 `"__NULL__"` 这类明确标记避免和空对象混淆）+ 布隆过滤器拦截明显不存在的 ID。
+- **缓存击穿**（单个热点 key 过期瞬间，海量请求同时打 DB）：热点预热 + 逻辑过期异步刷新 + 回源互斥锁（加锁用 `SET NX PX` 唯一值，生产推荐 Redisson）：
+  ```java
+  String lockKey = key + ":lock";
+  Boolean locked = stringRedisTemplate.opsForValue()
+      .setIfAbsent(lockKey, UUID.randomUUID().toString(), Duration.ofSeconds(5));
+  if (Boolean.TRUE.equals(locked)) {
+      try {
+          return loadFromDbAndRefreshCache(userId);
+      } finally {
+          // 生产环境必须用 Lua 校验唯一值后再删锁，防止误删他人锁
+          stringRedisTemplate.delete(lockKey);
+      }
+  }
+  Thread.sleep(50);
+  return getUserProfile(userId);
+  ```
+- **缓存雪崩**（大批 key 同时失效或 Redis 整体不可用）：TTL 随机抖动 + 分批预热 + 本地缓存兜底 + 限流降级 + 主从/哨兵/Cluster 高可用。
 
-## 穿透、击穿、雪崩
+## 7. Spring Boot 接入与 `@Cacheable` 边界
 
-### 缓存穿透
+引入 `spring-boot-starter-data-redis`，配置超时与 Lettuce 连接池（详细序列化排坑见 [RedisTemplate JSON 序列化配置](/notes/redis/redis-template-json)）：
 
-现象：请求不存在的数据，Redis 没有，MySQL 也没有，每次都打 DB。
-
-处理：
-
-- 参数校验，非法 ID 直接拒绝。
-- 空值缓存，短 TTL。
-- 布隆过滤器挡明显不存在的数据。
-
-空值缓存：
-
-```java
-if (user == null) {
-    stringRedisTemplate.opsForValue().set(key, "__NULL__", Duration.ofMinutes(1));
-    return null;
-}
-```
-
-### 缓存击穿
-
-现象：热点 key 过期，大量请求同时回源 DB。
-
-处理：
-
-- 热点 key 预热。
-- 热点 key 逻辑过期。
-- 回源时加互斥锁。
-- TTL 加随机抖动。
-
-互斥回源示例：
-
-```java
-String lockKey = key + ":lock";
-Boolean locked = stringRedisTemplate.opsForValue()
-    .setIfAbsent(lockKey, UUID.randomUUID().toString(), Duration.ofSeconds(5));
-
-if (Boolean.TRUE.equals(locked)) {
-    try {
-        return loadFromDbAndRefreshCache(userId);
-    } finally {
-        stringRedisTemplate.delete(lockKey);
-    }
-}
-
-Thread.sleep(50);
-return getUserProfile(userId);
-```
-
-生产里锁释放要校验唯一值，或者直接用 Redisson。
-
-### 缓存雪崩
-
-现象：大量 key 同时失效，或者 Redis 整体不可用。
-
-处理：
-
-- TTL 随机抖动。
-- 热点 key 分批预热。
-- 限流和降级。
-- 本地缓存兜底。
-- Redis 高可用部署和监控。
-
-## Spring Boot 接入
-
-依赖：
-
-```xml
-<dependency>
-    <groupId>org.springframework.boot</groupId>
-    <artifactId>spring-boot-starter-data-redis</artifactId>
-</dependency>
-```
-
-配置：
-
-```yaml
+::: code-group
+```yaml [application.yml]
 spring:
   data:
     redis:
@@ -314,9 +225,7 @@ spring:
           min-idle: 2
 ```
 
-常规项目优先用 `StringRedisTemplate`：
-
-```java
+```java [常规场景优先 StringRedisTemplate]
 @Service
 public class CacheService {
 
@@ -332,9 +241,7 @@ public class CacheService {
 }
 ```
 
-如果用 `RedisTemplate<String, Object>`，序列化器要统一：
-
-```java
+```java [多对象模板统一 JSON 序列化（Spring Data Redis 4.x）]
 @Bean
 public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory connectionFactory,
                                                    ObjectMapper objectMapper) {
@@ -352,93 +259,31 @@ public RedisTemplate<String, Object> redisTemplate(RedisConnectionFactory connec
     return template;
 }
 ```
+:::
 
-不要在同一个项目里一部分用 JDK 序列化，一部分用 JSON，一部分手写字符串。
-
-## `@Cacheable` 能不能用
-
-可以，但适合规则简单的缓存。
+Spring 的 `@Cacheable` / `@CacheEvict` 注解适合规则极简的查询缓存：
 
 ```java
 @Cacheable(cacheNames = "userProfile", key = "#userId", unless = "#result == null")
 public UserProfileVO getUserProfile(Long userId) {
     return userRepository.getProfile(userId);
 }
-```
 
-更新时删除：
-
-```java
 @CacheEvict(cacheNames = "userProfile", key = "#command.userId")
 public void updateUserProfile(UpdateUserCommand command) {
     userRepository.updateProfile(command);
 }
 ```
 
-不适合只靠注解的场景：
+但只要涉及**空值缓存、随机 TTL、互斥回源、批量删多 key，或者缓存结构与返回 VO 不一致**，就不要硬套注解，自己封装一层缓存客户端把一致性逻辑摊在明面上。
 
-- 需要空值缓存。
-- 需要随机 TTL。
-- 需要互斥回源。
-- 需要按多个 key 删除。
-- 缓存结构和返回结构不一致。
+## 8. 四个高频业务场景的正确姿势
 
-复杂缓存建议自己封装，不要让注解把一致性藏起来。
+### 分布式锁
+最小语义是 `SET lock:order:10001 <unique-value> NX PX 10000`，释放必须用 Lua 脚本校验 value 后再删。适合防重提交、短时间资源互斥、定时任务抢占、缓存击穿互斥回源；不适合长事务或强一致资金操作。生产优先用 Redisson 并配好等待时间、租约/看门狗和 `finally` 释放（详见 [Redis 分布式锁](/notes/redis/distributed-lock)）。
 
-## 分布式锁
-
-最小命令语义：
-
-```text
-SET lock:order:10001 <unique-value> NX PX 10000
-```
-
-释放锁必须校验 value：
-
-```lua
-if redis.call("get", KEYS[1]) == ARGV[1] then
-    return redis.call("del", KEYS[1])
-else
-    return 0
-end
-```
-
-锁适合：
-
-- 防重复提交。
-- 单个资源短时间互斥。
-- 定时任务抢占。
-- 缓存击穿时互斥回源。
-
-锁不适合：
-
-- 长事务。
-- 强一致资金操作。
-- 不知道任务最长执行多久。
-- 锁内调用很多外部系统。
-
-生产建议优先用 Redisson，并配置：
-
-- 等待时间。
-- 租约时间。
-- 看门狗续期是否符合业务。
-- finally 释放锁。
-- 加锁失败的业务返回。
-
-## 计数与限流
-
-简单计数：
-
-```java
-Long count = stringRedisTemplate.opsForValue().increment(key);
-if (count != null && count == 1) {
-    stringRedisTemplate.expire(key, Duration.ofMinutes(1));
-}
-```
-
-问题：`INCR` 成功后，如果设置过期失败，key 可能不过期。
-
-更稳的是 Lua：
+### 计数与限流
+直接先 `INCR` 再 `EXPIRE` 有一个经典漏洞：第一步成功、第二步网络断开会导致 key 永不过期。需要原子性时用 Lua 打包执行：
 
 ```lua
 local current = redis.call("incr", KEYS[1])
@@ -448,7 +293,7 @@ end
 return current
 ```
 
-滑动窗口可以用 `ZSet`：
+如果要做精确的**滑动窗口限流**，可以用 `ZSet` 以毫秒时间戳为 score、请求唯一 ID 为 member：每次写入后删掉窗口外旧记录并统计 `ZCARD`（同样建议放进 Lua 原子执行）：
 
 ```text
 ZADD login:window:13800138000 <timestamp> <requestId>
@@ -457,160 +302,29 @@ ZCARD login:window:13800138000
 EXPIRE login:window:13800138000 <window>
 ```
 
-限流要明确：
-
-- 按用户、IP、设备还是接口限。
-- 窗口大小。
-- 超限返回码。
-- 是否影响正常用户。
-
-## 排行榜
-
-`ZSet` 示例：
+### 排行榜
+用 `ZSet` 累加分值并按倒序取 TopN，注意日榜/周榜/总榜分 key、设过期归档，拿到 TopN ID 后再批量回源查详情：
 
 ```java
 String key = "mall:rank:product-hot:20240601";
 stringRedisTemplate.opsForZSet().incrementScore(key, productId.toString(), 1);
 stringRedisTemplate.expire(key, Duration.ofDays(3));
+Set<String> top100 = stringRedisTemplate.opsForZSet().reverseRange(key, 0, 99);
 ```
 
-查 TopN：
+### 库存绝不要只靠 Redis
+千万不要觉得“Redis 快，直接 `DECR` 扣完就下单成功”——Redis 扣了但 MySQL 写单失败怎么办？取消订单怎么回补？Redis 宕机重启丢了最后一秒 AOF 怎么办？更稳的链路是分层配合：
 
-```java
-Set<String> productIds = stringRedisTemplate.opsForZSet()
-    .reverseRange(key, 0, 99);
-```
+<NoteFlow :steps="[
+  { title: 'Redis 预热与前置拦截', desc: '活动开始前预热库存，利用内存高并发快速挡掉明显无货的流量。' },
+  { title: '异步削峰（MQ）', desc: '通过拦截的请求投递下单/冻结消息到 MQ，把瞬时尖峰拉平。' },
+  { title: 'MySQL 条件更新做最终扣减', desc: '执行 UPDATE sku_stock SET available_stock = available_stock - 1 WHERE sku_id = 10001 AND available_stock >= 1，受影响行数为 1 才算真正扣减成功。' },
+  { title: '定时对账与补偿', desc: '定期核对 Redis 剩余库存、订单表与库存流水，修复偶发偏差。' }
+]" />
 
-注意：
+## 9. 大 Key、热点 Key 与线上监控红线
 
-- 日榜、周榜、总榜要分 key。
-- score 含义要稳定。
-- 榜单详情通常还要批量查数据库或缓存。
-- 榜单 key 要有过期和归档策略。
-
-## 库存不要只靠 Redis
-
-常见误区：
-
-```text
-Redis 很快 -> 直接 INCR/DECR 扣库存 -> 订单成功
-```
-
-问题：
-
-- Redis 扣了，MySQL 写失败怎么办。
-- MySQL 扣了，Redis 删除失败怎么办。
-- 订单取消要怎么回补。
-- Redis 重启丢数据怎么办。
-- 超卖和少卖怎么对账。
-
-更稳的模式：
-
-```text
-1. Redis 做活动库存预热和快速拦截
-2. 请求进入后写订单 / 冻结库存消息
-3. MySQL 做最终扣减，带条件更新
-4. MQ 异步削峰
-5. 定时对账 Redis、订单、库存流水
-```
-
-MySQL 条件扣减示例：
-
-```sql
-update sku_stock
-set available_stock = available_stock - 1
-where sku_id = 10001
-  and available_stock >= 1;
-```
-
-受影响行数为 1 才算扣减成功。
-
-## 大 key 和热点 key
-
-大 key 风险：
-
-- 网络传输慢。
-- 删除阻塞。
-- 序列化慢。
-- 主从同步压力大。
-- 迁移和扩容风险高。
-
-常见大 key：
-
-- 一个 Hash 放几十万字段。
-- 一个 String 放几 MB JSON。
-- 一个 List / Set / ZSet 无限增长。
-
-处理：
-
-- 拆 key。
-- 分页读。
-- 控制集合长度。
-- 删除用异步删除能力。
-- 定期扫描和报警。
-
-热点 key 风险：
-
-- 单 key 被大量请求打爆。
-- Redis Cluster 下单 slot 压力大。
-- 本地缓存可能更合适。
-
-处理：
-
-- 本地缓存。
-- key 分片。
-- 热点预热。
-- 限流。
-- 逻辑过期异步刷新。
-
-## 监控指标
-
-至少看这些：
-
-- 命中率。
-- QPS。
-- 平均耗时和 P99。
-- 慢命令。
-- 内存使用率。
-- 连接数。
-- key 数量。
-- 过期 key 数。
-- 大 key。
-- 热点 key。
-- 阻塞命令：`keys`、大范围 `hgetall`、大集合操作。
-
-线上不要使用：
-
-```text
-KEYS *
-```
-
-排查用：
-
-```text
-SCAN 0 MATCH mall:user:* COUNT 100
-```
-
-`SCAN` 也不是完全免费，只是比 `KEYS` 安全很多。
-
-## 落地检查清单
-
-- [ ] key 命名规则统一。
-- [ ] 所有缓存 key 都有 TTL 策略。
-- [ ] 空值缓存和真实数据能区分。
-- [ ] TTL 有随机抖动。
-- [ ] 写 MySQL 后删除缓存，而不是随手更新缓存。
-- [ ] 删除缓存放到事务提交后。
-- [ ] 缓存击穿有互斥或逻辑过期方案。
-- [ ] 没有把 Redis 当最终数据库。
-- [ ] 分布式锁有唯一值、过期、校验释放。
-- [ ] 序列化方式统一。
-- [ ] 大 key、热点 key、慢命令有监控。
-- [ ] Redis 不可用时核心业务有降级策略。
-
-## 参考
-
-- [Redis data types](https://redis.io/docs/latest/develop/data-types/)
-- [Redis keyspace](https://redis.io/docs/latest/develop/using-commands/keyspace/)
-- [Redis EXPIRE](https://redis.io/docs/latest/commands/expire/)
-- [Redis SET](https://redis.io/docs/latest/commands/set/)
+- **大 Key**（单个 String 几 MB、Hash 几十万字段、List/Set/ZSet 无限增长）：拖慢传输、序列化、主从同步与扩容迁移，同步 `DEL` 甚至会直接卡死单线程。治理手段：按业务维度拆 key、集合加容量上限（如 `LTRIM`）、分页读取、删除改用异步 `UNLINK`、定期扫描告警。
+- **热点 Key**（单 key 承载极高 QPS，Cluster 下打爆单 slot）：结合本地缓存（Caffeine）、key 分片、活动前预热、入口限流与逻辑过期异步刷新。
+- **线上禁用 `KEYS *`**：`KEYS *` 会阻塞主线程扫全库，排查必须改用增量游标 `SCAN 0 MATCH mall:user:* COUNT 100`。
+- **核心监控面板**：命中率、QPS、平均耗时与 P99、`SLOWLOG` 慢命令、内存使用率、连接数、key 总数与过期速率、大 key/热点 key 以及高危阻塞命令（`KEYS`、大范围 `HGETALL`/`SMEMBERS`）。

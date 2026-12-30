@@ -5,239 +5,70 @@ sidebarTitle: OpenFeign
 
 # OpenFeign 使用笔记
 
-OpenFeign 适合把“服务间 HTTP 调用”收敛成声明式客户端：
+在 Spring Cloud 微服务体系里，服务之间走 HTTP/JSON 通信时，直接手写 `RestTemplate` 或 `WebClient` 很快就会沦为满屏的 URL 拼接、Header 透传和反序列化样板代码。OpenFeign 的价值在于让你用**声明式 Java 接口**描述远程 HTTP 调用，在编译期保持强类型契约，在运行期通过动态代理自动完成负载均衡、编码解码、拦截器透传和熔断降级。
 
-```text
-Service
-  -> Feign Client
-  -> HTTP
-  -> Downstream Service
-```
+## 动态代理链路与目录隔离规范
 
-它看起来像本地方法调用，但底层仍然是远程调用。
-所以这篇不讲“Feign 很方便”，只记项目里怎么写才稳：客户端怎么定义、超时怎么配、请求头怎么透传、异常怎么业务化、fallback 和重试什么时候不能乱用。
+很多人用 OpenFeign 只知道贴个 `@FeignClient`，一旦遇到“配置串味”或“超时不生效”就无从下手。把它的运行时链路拆开看，核心只有四个环节：
 
-## 依赖和开启 Feign
+<NoteFlow :steps="[
+  { title: '扫描与代理注册', tag: 'FeignClientsRegistrar', desc: '@EnableFeignClients 触发 BeanDefinition 扫描，为每个 @FeignClient 接口注册 FeignClientFactoryBean。' },
+  { title: '独立子容器隔离', tag: 'FeignClientFactory', desc: '每个客户端名拥有独立的 Spring 子上下文，隔离各自的 Encoder、Decoder、Contract、Logger 与 RequestInterceptor。' },
+  { title: '方法调用转 HTTP', tag: 'SynchronousMethodHandler', desc: 'JDK 动态代理拦截接口方法，通过 RequestTemplate 拼装路径与参数，依次执行所有 RequestInterceptor。' },
+  { title: '负载均衡与解码', tag: 'Client / ErrorDecoder', desc: 'FeignBlockingLoadBalancerClient 从 Nacos 选出实例节点发起真实 HTTP 请求，成功走 Decoder，非 2xx 走 ErrorDecoder。' }
+]" />
 
-Spring Cloud 项目里一般引入：
+为了防止客户端接口、专有配置和远程 DTO 散落在业务包里造成循环依赖，建议按“下游服务”在 `client/` 下独立分包：
 
-```xml
-<dependency>
-    <groupId>org.springframework.cloud</groupId>
-    <artifactId>spring-cloud-starter-openfeign</artifactId>
-</dependency>
-```
+<NoteTree :nodes="[
+  {
+    name: 'client/user/',
+    tag: '下游服务隔离包',
+    note: '每个被调用的下游服务独占一个子包，严禁跨包复用配置类',
+    children: [
+      { name: 'UserClient.java', tag: '@FeignClient', note: '声明式接口，只定义远程 HTTP 契约，不夹杂复杂业务编排' },
+      { name: 'UserClientConfig.java', tag: '局部配置类', note: '注册该下游专用的 ErrorDecoder、Interceptor 或日志级别，绝不加 @Configuration' },
+      { name: 'UserClientErrorDecoder.java', tag: 'ErrorDecoder', note: '将下游 404/429/5xx 响应体翻译为本服务可识别的业务异常' },
+      { name: 'UserClientFallbackFactory.java', tag: 'FallbackFactory', note: '捕获异常并执行分级降级，同时保留根因 Throwable 便于日志排障' },
+      { name: 'dto/', tag: '远程传输契约', note: '独立存放 UserDetailDTO、UserBatchQueryReq，与本服务对外 VO 解耦' }
+    ]
+  }
+]" />
 
-启动类开启 Feign：
+启动类上使用 `@EnableFeignClients(basePackages = "com.example.order.client")` 精确缩小扫描范围，不要默认扫描整个根包。
 
-```java
-@SpringBootApplication
-@EnableFeignClients(basePackages = "com.example.order.client")
-public class OrderApplication {
+## 接口声明：name、url、path 与契约解耦
 
-    public static void main(String[] args) {
-        SpringApplication.run(OrderApplication.class, args);
-    }
-}
-```
-
-建议显式指定 `basePackages`。
-不要让 Feign 扫描范围过大，后面多模块项目里会更难控制。
-
-## 推荐目录结构
-
-以订单服务调用用户服务为例：
-
-```text
-com.example.order
-├─ controller
-├─ service
-├─ domain
-├─ repository
-├─ client
-│  └─ user
-│     ├─ UserClient.java
-│     ├─ UserClientConfig.java
-│     ├─ UserClientErrorDecoder.java
-│     ├─ UserClientFallbackFactory.java
-│     └─ dto
-│        ├─ UserBatchQueryRequest.java
-│        └─ UserProfileResponse.java
-└─ config
-   └─ FeignCommonConfig.java
-```
-
-`client` 包是外部服务适配层。
-
-它不应该放：
-
-- 本地业务编排
-- Controller 返回 VO
-- 数据库 Entity
-- 复杂补偿逻辑
-
-它只负责把远程接口契约稳定地封装起来。
-
-## 最小 Client
+一个规范的 `@FeignClient` 声明会把注册中心服务名、直连调试地址和公共路径前缀区分清楚：
 
 ```java
 @FeignClient(
-        name = "user-service",
-        path = "/api/users",
-        configuration = UserClientConfig.class
+    name = "user-service",
+    url = "${feign.client.user-service.url:}",
+    path = "/api/v1/users",
+    configuration = UserClientConfig.class,
+    fallbackFactory = UserClientFallbackFactory.class
 )
 public interface UserClient {
 
-    @GetMapping("/{id}")
-    UserProfileResponse getById(@PathVariable("id") Long id);
+    @GetMapping("/{userId}")
+    ApiResponse<UserDetailDTO> getById(@PathVariable("userId") Long userId);
 
-    @PostMapping("/batch-query")
-    List<UserProfileResponse> batchQuery(@RequestBody UserBatchQueryRequest request);
+    @PostMapping("/batch")
+    ApiResponse<List<UserDetailDTO>> batchQuery(@RequestBody UserBatchQueryReq req);
 }
 ```
 
-业务层调用：
+这里有四个容易忽视的工程细节：
 
-```java
-@Service
-public class OrderQueryService {
+- **`name` 与 `url` 的优先级**：线上走 [Nacos](./nacos.md) 服务发现时，只配 `name = "user-service"`，由 `FeignBlockingLoadBalancerClient` 动态解析实例列表；本地联调想临时直连某台机器时，通过配置项给 `url` 注入值即可覆盖服务发现。注意 `url` 为空字符串时 OpenFeign 仍会走负载均衡。
+- **`@PathVariable` 和 `@RequestParam` 必须显式写明名称**：即使开启了 `-parameters` 编译选项，显式写 `@PathVariable("userId")` 也能避免字节码重构或不同编译器配置下抛出 `IllegalStateException: PathVariable annotation was empty`。
+- **远程 DTO 与对外 VO 必须解耦**：不要图省事直接把下游返回的 `UserDetailDTO` 透传给前端 Controller。下游随时可能增删字段或改枚举值，一旦直接暴露，下游的一次小改动就会击穿你的外部接口契约。具体分层边界可以参考 [分层与 DTO 规范](./layering-dto.md)。
+- **避免在 `default` 方法里塞业务逻辑**：有人喜欢在 `UserClient` 接口里写 `default` 方法去拼装多个远程调用或写缓存逻辑，这会让“薄网络边界”退化成隐藏的 Service 层，既不利于单测 Mock，也不利于统一做监控和超时预算控制。
 
-    private final OrderRepository orderRepository;
-    private final UserClient userClient;
+## 超时控制、配置隔离坑与响应解包
 
-    public OrderQueryService(OrderRepository orderRepository, UserClient userClient) {
-        this.orderRepository = orderRepository;
-        this.userClient = userClient;
-    }
-
-    public OrderDetailVO getDetail(Long orderId) {
-        Order order = orderRepository.findById(orderId)
-                .orElseThrow(() -> new BizException("订单不存在"));
-
-        UserProfileResponse user = userClient.getById(order.getUserId());
-
-        return OrderDetailVO.from(order, user);
-    }
-}
-```
-
-注意这里的调用虽然像本地方法：
-
-```java
-userClient.getById(order.getUserId())
-```
-
-但它背后有网络、超时、序列化、下游异常和版本兼容问题。
-
-## `name`、`url`、`path`
-
-### `name`
-
-```java
-@FeignClient(name = "user-service")
-```
-
-通常表示服务名。
-
-如果接了 Nacos、Eureka、Consul 这类注册中心，`name` 会用于服务发现和负载均衡。
-
-### `url`
-
-```java
-@FeignClient(
-        name = "third-party-pay",
-        url = "${remote.pay.url}"
-)
-```
-
-`url` 表示直连地址。
-
-适合：
-
-- 第三方 HTTP API
-- 本地联调
-- 没有服务注册中心的系统
-
-有 `url` 时，通常不会再走注册中心按服务名找实例。
-
-### `path`
-
-```java
-@FeignClient(
-        name = "user-service",
-        path = "/api/users"
-)
-```
-
-`path` 是这个 Client 的统一路径前缀。
-
-方法上只写剩余路径：
-
-```java
-@GetMapping("/{id}")
-UserProfileResponse getById(@PathVariable("id") Long id);
-```
-
-## DTO 要分开
-
-Feign DTO 只代表远程接口契约。
-
-不要这样：
-
-```java
-@GetMapping("/{id}")
-UserVO getById(@PathVariable("id") Long id);
-```
-
-然后 Controller 直接返回：
-
-```java
-return userClient.getById(id);
-```
-
-更稳：
-
-```java
-public record UserProfileResponse(
-        Long id,
-        String nickname,
-        String avatar,
-        Integer status
-) {
-}
-```
-
-本地 VO 自己组装：
-
-```java
-public record OrderDetailVO(
-        Long orderId,
-        String orderNo,
-        String buyerName,
-        BigDecimal amount
-) {
-    public static OrderDetailVO from(Order order, UserProfileResponse user) {
-        return new OrderDetailVO(
-                order.getId(),
-                order.getOrderNo(),
-                user.nickname(),
-                order.getAmount()
-        );
-    }
-}
-```
-
-原因很简单：
-
-- 下游响应结构不等于你的前端展示结构。
-- 下游字段变化不能直接污染你的 Controller。
-- 本地领域对象不应该被远程契约牵着走。
-
-## 超时配置
-
-远程调用必须配置超时。
-
-全局默认：
+微服务里最致命的故障模式之一是**慢下游拖死上游线程池**。OpenFeign 必须同时配置全局默认超时和按客户端覆盖的精细超时：
 
 ```yaml
 spring:
@@ -246,485 +77,101 @@ spring:
       client:
         config:
           default:
-            connectTimeout: 2000
-            readTimeout: 3000
-            loggerLevel: basic
-```
-
-单个 Client 覆盖：
-
-```yaml
-spring:
-  cloud:
-    openfeign:
-      client:
-        config:
+            connect-timeout: 2000
+            read-timeout: 3000
+            logger-level: basic
           user-service:
-            connectTimeout: 1000
-            readTimeout: 2000
-            loggerLevel: basic
-          third-party-pay:
-            connectTimeout: 3000
-            readTimeout: 8000
-            loggerLevel: basic
+            connect-timeout: 1500
+            read-timeout: 2500
+      httpclient:
+        hc5:
+          enabled: true # 启用 Apache HttpClient 5 连接池，替代默认的单连接 HttpURLConnection
 ```
 
-两个时间要分清：
+底层默认的 `Client.Default` 基于 JDK `HttpURLConnection`，没有完善的连接池管理，高并发下频繁建连拆连会导致大量 `TIME_WAIT`。生产环境务必引入 `feign-hc5` 或 `feign-okhttp` 并开启连接池，复用 TCP 长连接。
 
-| 配置 | 含义 |
-| --- | --- |
-| `connectTimeout` | 建立连接最多等多久 |
-| `readTimeout` | 请求发出后，等响应最多多久 |
+::: warning 局部配置类千万不要加 `@Configuration`
+如果给 `UserClientConfig` 加上了 `@Configuration` 且它位于 `@SpringBootApplication` 的组件扫描路径下，Spring 就会把它注册到**主容器**里，导致其中定义的 `ErrorDecoder` 或 `RequestInterceptor` 瞬间污染到**所有** `@FeignClient`！正确做法是不加 `@Configuration`，只通过 `@FeignClient(configuration = UserClientConfig.class)` 让 OpenFeign 把它加载进该客户端专属的子上下文中。
+:::
 
-经验：
+当下游统一返回 `ApiResponse<T>` 包装体时，建议在 Facade/Gateway 层做一次统一解包（检查 `code == 0` 且 `data != null`，否则抛出携带下游 `code` 和 `message` 的业务异常），避免每个业务 Service 里重复写 `if (!resp.isSuccess())`。
 
-- 内部服务同步调用不要配太长。
-- 支付、第三方接口可以按 SLA 单独放宽。
-- 超时不是越大越稳，越大越容易拖垮上游线程。
+## 拦截器透传、错误解码与分级降级
 
-## Client 配置类
+### RequestInterceptor 透传上下文
 
-给用户服务单独配置：
+跨服务调用时，链路追踪 ID、租户 ID、登录用户标识和鉴权令牌通常需要沿调用链自动透传，这正是 `RequestInterceptor` 的职责：
 
 ```java
-public class UserClientConfig {
+public class ContextHeaderInterceptor implements RequestInterceptor {
 
-    @Bean
-    public ErrorDecoder userClientErrorDecoder() {
-        return new UserClientErrorDecoder();
-    }
+    private static final List<String> ALLOWED_HEADERS = List.of(
+        "X-Trace-Id", "X-Tenant-Id", "X-User-Id", "Authorization"
+    );
 
-    @Bean
-    public RequestInterceptor userClientRequestInterceptor() {
-        return template -> {
-            template.header("X-Client-Name", "order-service");
-        };
-    }
-}
-```
-
-注意：如果这个配置类被全局扫描成普通 Spring Bean，它可能影响所有 Feign Client。
-所以项目里要明确约定：
-
-- 公共配置放 `FeignCommonConfig`
-- Client 专属配置放对应 `client.xxx` 包
-- 不要把专属配置类随手丢到全局 `config` 包里
-
-## 请求头透传
-
-公共上下文用 `RequestInterceptor`：
-
-```java
-@Configuration
-public class FeignCommonConfig {
-
-    @Bean
-    public RequestInterceptor traceRequestInterceptor() {
-        return template -> {
-            putHeaderIfPresent(template, "X-Trace-Id", TraceContext.getTraceId());
-            putHeaderIfPresent(template, "X-Tenant-Id", TenantContext.getTenantId());
-            putHeaderIfPresent(template, "X-User-Id", UserContext.getUserId());
-        };
-    }
-
-    private void putHeaderIfPresent(RequestTemplate template, String name, String value) {
-        if (StringUtils.hasText(value)) {
-            template.header(name, value);
+    @Override
+    public void apply(RequestTemplate template) {
+        // 1. 优先从 MDC 或当前线程上下文取 TraceId，保证异步场景也能补齐
+        String traceId = MDC.get("traceId");
+        if (traceId != null && !traceId.isBlank()) {
+            template.header("X-Trace-Id", traceId);
+        }
+        // 2. 仅白名单透传上游请求头，绝不无脑全量拷贝
+        ServletRequestAttributes attrs =
+            (ServletRequestAttributes) RequestContextHolder.getRequestAttributes();
+        if (attrs != null) {
+            HttpServletRequest request = attrs.getRequest();
+            for (String header : ALLOWED_HEADERS) {
+                String val = request.getHeader(header);
+                if (val != null && !template.headers().containsKey(header)) {
+                    template.header(header, val);
+                }
+            }
         }
     }
 }
 ```
 
-适合统一透传：
+这里有两个关键约束：一是**只做白名单透传**，绝不要把 `Host`、`Content-Length`、`Accept-Encoding` 或无关的 Cookie 原封不动转发给下游，否则轻则触发 `400 Bad Request`，重则引发越权或压缩流解析失败；二是如果涉及异步线程（如 `@Async` 或 `CompletableFuture`），`RequestContextHolder` 基于 `ThreadLocal` 会丢失上下文，需要提前提取再传递。
 
-- `X-Trace-Id`
-- `X-Request-Id`
-- `X-Tenant-Id`
-- `X-User-Id`
-- `Authorization`
-- 幂等 Key
+### ErrorDecoder 翻译下游异常
 
-不建议每个业务方法里手动拼 header。
-
-如果是第三方接口鉴权，建议放在对应 Client 配置里，不要混进全局拦截器。
-
-## 错误处理：`ErrorDecoder`
-
-Feign 默认抛出来的异常通常太泛。
-
-更稳的是把 HTTP 错误转换成业务能理解的异常：
+默认情况下，OpenFeign 收到非 2xx HTTP 状态码时会抛出笼统的 `FeignException`，调用方很难区分“用户不存在（404）”、“触发限流（429）”还是“下游内部报错（500）”。实现自定义 `ErrorDecoder` 可以把 HTTP 状态码和响应体精准映射到本服务的业务异常体系（配合 [异常与错误码设计](./exception-error-code.md)）：
 
 ```java
 public class UserClientErrorDecoder implements ErrorDecoder {
 
-    private final ErrorDecoder defaultErrorDecoder = new Default();
+    private final ErrorDecoder defaultDecoder = new Default();
 
     @Override
     public Exception decode(String methodKey, Response response) {
-        if (response.status() == 404) {
-            return new RemoteUserNotFoundException("用户不存在");
+        int status = response.status();
+        if (status == 404) {
+            return new BizException(ErrorCode.USER_NOT_FOUND, "下游用户不存在");
         }
-
-        if (response.status() == 429) {
-            return new RemoteRateLimitException("用户服务限流");
+        if (status == 429) {
+            return new BizException(ErrorCode.DOWNSTREAM_RATE_LIMITED, "用户服务触发限流");
         }
-
-        if (response.status() >= 500) {
-            return new RemoteServiceException("用户服务异常");
+        if (status >= 500) {
+            return new DownstreamException("用户服务内部异常, status=" + status);
         }
-
-        return defaultErrorDecoder.decode(methodKey, response);
+        return defaultDecoder.decode(methodKey, response);
     }
 }
 ```
 
-业务层就可以按异常类型处理：
+### FallbackFactory 与降级红线
 
-```java
-try {
-    UserProfileResponse user = userClient.getById(userId);
-    return UserVO.from(user);
-} catch (RemoteUserNotFoundException exception) {
-    throw new BizException("用户不存在");
-} catch (RemoteServiceException exception) {
-    throw new BizException("用户服务暂时不可用");
-}
-```
+集成 [Sentinel](./sentinel.md)（开启 `feign.sentinel.enabled: true`）后，优先使用 `FallbackFactory<UserClient>` 而不是简单的 `fallback` 类，因为 `FallbackFactory.create(Throwable cause)` 能把真实异常传进来，方便你在日志里区分到底是超时、熔断（`DegradeException`）还是下游 500。
 
-错误要尽早业务化。
-不要让上层到处判断 `FeignException.status()`。
+降级策略必须严守业务红线：
 
-## 统一响应体怎么处理
+- **非核心读依赖**（用户昵称、头像、推荐标签、积分展示）：可以在 `FallbackFactory` 里返回安全默认值或空集合，保证主流程可用。
+- **核心写依赖与强校验路径**（下单扣库存、支付扣款、余额转账、权限校验）：**绝对禁止假成功或静默吞掉异常**，必须显式抛出业务异常或向上传递失败，由调用方决定重试还是回滚。
 
-很多内部接口会返回统一结构：
+## 重试约束、防 N+1 与生产日志
 
-```json
-{
-  "code": "0",
-  "message": "success",
-  "data": {}
-}
-```
-
-Feign Client 可以直接声明包装响应：
-
-```java
-@GetMapping("/{id}")
-ApiResponse<UserProfileResponse> getById(@PathVariable("id") Long id);
-```
-
-业务层拆开：
-
-```java
-ApiResponse<UserProfileResponse> response = userClient.getById(userId);
-
-if (!response.success()) {
-    throw new RemoteBusinessException(response.code(), response.message());
-}
-
-UserProfileResponse user = response.data();
-```
-
-也可以自定义 Decoder 做统一拆包，但不要一开始就过度封装。
-如果团队还没统一好错误模型，显式处理反而更清楚。
-
-## Fallback：优先用 `FallbackFactory`
-
-如果要降级，优先用 `FallbackFactory`，因为它能拿到失败原因。
-
-```java
-@FeignClient(
-        name = "user-service",
-        path = "/api/users",
-        fallbackFactory = UserClientFallbackFactory.class
-)
-public interface UserClient {
-
-    @GetMapping("/{id}")
-    UserProfileResponse getById(@PathVariable("id") Long id);
-}
-```
-
-```java
-@Component
-public class UserClientFallbackFactory implements FallbackFactory<UserClient> {
-
-    @Override
-    public UserClient create(Throwable cause) {
-        return new UserClient() {
-            @Override
-            public UserProfileResponse getById(Long id) {
-                throw new RemoteServiceUnavailableException("用户服务不可用", cause);
-            }
-        };
-    }
-}
-```
-
-不要写这种假成功：
-
-```java
-return new UserProfileResponse(id, "默认用户", "", 1);
-```
-
-除非业务明确允许降级展示。
-
-## 什么时候可以 fallback
-
-适合 fallback：
-
-- 推荐内容
-- 用户头像、标签、画像补充
-- 非核心展示字段
-- 失败后可以展示默认值的查询
-
-不适合 fallback：
-
-- 下单
-- 扣库存
-- 扣余额
-- 支付状态查询
-- 权限判断
-- 审批流转
-
-核心链路宁愿失败得明确，也不要伪成功。
-
-因为伪成功会让数据状态变脏，后面补偿更痛苦。
-
-## 重试和幂等
-
-不要一看到超时就开重试。
-
-可以考虑重试：
-
-- GET 查询
-- 幂等的状态查询
-- 明确支持幂等 Key 的 POST
-- 临时网络抖动
-
-不要随便重试：
-
-- 创建订单
-- 扣余额
-- 发优惠券
-- 创建支付单
-- 发送短信
-
-如果必须重试，先设计幂等：
-
-```java
-@PostMapping("/orders")
-CreateOrderResponse createOrder(
-        @RequestHeader("Idempotency-Key") String idempotencyKey,
-        @RequestBody CreateOrderRequest request
-);
-```
-
-业务调用：
-
-```java
-String idempotencyKey = "order:create:" + command.requestId();
-orderClient.createOrder(idempotencyKey, request);
-```
-
-没有幂等保障的写接口，不要靠客户端重试赌运气。
-
-## 避免 N+1 远程调用
-
-错误示例：
-
-```java
-List<OrderDetailVO> detailList = orders.stream()
-        .map(order -> {
-            UserProfileResponse user = userClient.getById(order.getUserId());
-            return OrderDetailVO.from(order, user);
-        })
-        .toList();
-```
-
-100 条订单就可能调用 100 次用户服务。
-
-更稳的是让下游提供批量接口：
-
-```java
-@PostMapping("/batch-query")
-List<UserProfileResponse> batchQuery(@RequestBody UserBatchQueryRequest request);
-```
-
-调用方先聚合 ID：
-
-```java
-List<Long> userIds = orders.stream()
-        .map(Order::getUserId)
-        .filter(Objects::nonNull)
-        .distinct()
-        .toList();
-
-List<UserProfileResponse> users = userClient.batchQuery(new UserBatchQueryRequest(userIds));
-
-Map<Long, UserProfileResponse> userMap = users.stream()
-        .collect(Collectors.toMap(
-                UserProfileResponse::id,
-                Function.identity(),
-                (oldValue, newValue) -> oldValue
-        ));
-
-List<OrderDetailVO> detailList = orders.stream()
-        .map(order -> OrderDetailVO.from(order, userMap.get(order.getUserId())))
-        .toList();
-```
-
-服务间调用最怕“写起来像本地循环”。
-每一个 Feign 方法调用都是真 HTTP。
-
-## 日志级别
-
-Feign 常见日志级别：
-
-| 级别 | 内容 |
-| --- | --- |
-| `none` | 不记录 |
-| `basic` | 方法、URL、状态码、耗时 |
-| `headers` | 再加请求和响应头 |
-| `full` | 再加 body 和 metadata |
-
-生产环境建议：
-
-```yaml
-spring:
-  cloud:
-    openfeign:
-      client:
-        config:
-          default:
-            loggerLevel: basic
-```
-
-只在排查单个 Client 时临时开 `full`。
-
-原因：
-
-- body 可能很大
-- token 和手机号可能泄露
-- 日志量会暴涨
-- 慢接口会被日志进一步拖慢
-
-如果必须打请求响应 body，要先做脱敏。
-
-## 服务间调用不要层层套娃
-
-危险链路：
-
-```text
-order-service
-  -> user-service
-    -> permission-service
-      -> tenant-service
-```
-
-问题：
-
-- 延迟叠加
-- 超时难配置
-- 一层失败拖垮整条链
-- 排查时链路太长
-
-改法：
-
-- 能批量就批量。
-- 能缓存就缓存。
-- 能异步就异步。
-- 聚合逻辑尽量收敛在明确的应用服务里。
-- 不要一个接口里反复调用同一个下游。
-
-OpenFeign 只是降低调用成本，不代表应该增加调用次数。
-
-## Feign Client 里不要写业务逻辑
-
-不要这样：
-
-```java
-@FeignClient(name = "user-service")
-public interface UserClient {
-
-    @GetMapping("/api/users/{id}")
-    UserProfileResponse getById(@PathVariable("id") Long id);
-
-    default UserProfileResponse getRequiredUser(Long id) {
-        UserProfileResponse user = getById(id);
-        if (user == null) {
-            throw new BizException("用户不存在");
-        }
-        return user;
-    }
-}
-```
-
-Client 只描述远程接口。
-
-业务语义放 Service：
-
-```java
-public UserProfileResponse getRequiredUser(Long userId) {
-    UserProfileResponse user = userClient.getById(userId);
-    if (user == null) {
-        throw new BizException("用户不存在");
-    }
-    return user;
-}
-```
-
-这样远程契约和本地业务规则不会混在一起。
-
-## 常见坑
-
-### 1. Feign 返回对象直接返回给前端
-
-下游响应结构会污染你的前端接口。
-要转成本地 VO。
-
-### 2. 循环里逐条远程调用
-
-这是 N+1 HTTP 调用。
-让下游提供批量接口。
-
-### 3. 关键链路 fallback 假成功
-
-下单、支付、扣库存、权限判断不要返回默认值糊弄过去。
-
-### 4. 没配超时
-
-下游一慢，上游线程池也会被拖住。
-
-### 5. 错误没有业务化
-
-所有异常都抛 `FeignException`，Service 层就没法做清晰处理。
-
-### 6. 日志开 `full` 不脱敏
-
-容易泄露 token、手机号、身份证、地址等敏感信息。
-
-### 7. 写接口无幂等还开启重试
-
-可能重复创建、重复扣款、重复发券。
-
-### 8. 忽略版本兼容
-
-下游字段改名、枚举扩展、响应结构变化，都可能让上游反序列化或业务判断出问题。
-
-## 项目检查清单
-
-接一个新的 Feign Client 时，至少检查：
-
-- Client 包位置是否清晰？
-- `name`、`url`、`path` 是否用对？
-- DTO 是否和本地 VO / Entity 分开？
-- 是否配置了 connect timeout 和 read timeout？
-- 是否需要透传 trace、tenant、token？
-- HTTP 错误是否转换成业务异常？
-- 是否需要批量接口，避免 N+1 调用？
-- fallback 是不是只用于弱依赖读接口？
-- 写接口是否有幂等 Key？
-- 是否禁止对非幂等接口重试？
-- 日志级别是否合适，敏感字段是否脱敏？
-- 调用链是否过深？
+- **重试只给幂等接口开**：OpenFeign 默认 `Retryer.NEVER_RETRY`，这是非常保守且正确的默认行为。只有在明确幂等的查询接口（`GET`）或携带了全局 `Idempotency-Key` 的写接口上，才允许按需开启有限次重试；对非幂等的扣款/创建订单接口开重试，下游一旦“处理成功但响应超时”，重试就会直接制造双倍扣款。
+- **杜绝循环里的远程 N+1 调用**：拿到 50 条订单记录后，绝不要在 `for` 循环里调用 50 次 `userClient.getById(order.getUserId())`。先收集去重后的 `Set<Long> userIds`，通过一次 `userClient.batchQuery(...)` 批量拉回并转成 `Map<Long, UserDetailDTO>` 组装，必要时对超大集合按 100~200 条分批请求。
+- **控制调用链深度**：A 调 B、B 调 C、C 调 D 的深层同步链条会让可用性按乘积急剧下降（四个 99.9% 的服务串联，整体可用性掉到 99.6%），超时预算也会层层放大。能异步解耦的旁路动作交给消息队列，不要全堆在同步 Feign 链路里。
+- **日志级别按环境收敛**：OpenFeign 提供 `none`、`basic`、`headers`、`full` 四级日志，且必须把对应 Client 接口的 logger 设为 `DEBUG` 才会输出。生产环境最多开到 `basic`（记录方法、URL、状态码、耗时），严禁开启 `full` 把包含 `Authorization`、身份证号或手机号的完整请求体和响应体打进日志系统。

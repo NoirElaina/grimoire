@@ -5,124 +5,39 @@ sidebarTitle: 配置与 Profile
 
 # Spring Boot 配置文件与 Profile
 
-> 配置管理不是把所有东西塞进 `application.yml`。工程上重点是环境隔离、敏感信息、默认值、可验证；原理上要懂配置怎么被加载成 `Environment`、优先级为什么是那样、`@Profile` 和 `@ConfigurationProperties` 怎么生效。
+配置管理远不只是把数据库地址和端口号塞进 `application.yml`。在真实的多环境工程里，真正容易出事故的往往是：本地配置不小心盖掉了生产参数、密钥明文被提交进了 Git 仓库、线上启动到一半才因为少配一个 JWT 密钥报错，或者接了配置中心却搞不清为什么改了配置没生效。把底层的 `Environment` 与 `PropertySource` 加载机制理顺，这些问题就会迎刃而解。
 
-## 基础写法
+## 底层机制：`Environment` 与有序 `PropertySource`
 
-`application.yml`：
+Spring 将来自命令行、环境变量、JVM 系统属性、YAML 文件和配置中心的零散配置，全部统一抽象为 `Environment` 接口。它内部维护着一个 **`MutablePropertySources` 有序列表**，每一个配置来源都会被包装成一个 `PropertySource` 按优先级插进列表：
 
-```yaml
-spring:
-  application:
-    name: flashmart
-  profiles:
-    active: local
+<NoteTree :nodes="[
+  {
+    name: 'Environment (StandardServletEnvironment)',
+    tag: '配置总入口',
+    note: 'getProperty(key) 按顺序从头遍历，第一个命中即返回',
+    children: [
+      { name: '1. 命令行参数', tag: '最高优先级', note: '例如 --server.port=8081' },
+      { name: '2. SPRING_APPLICATION_JSON', note: '通过环境变量或系统属性注入的内联 JSON' },
+      { name: '3. JVM 系统属性', note: '启动参数 -Dspring.profiles.active=prod' },
+      { name: '4. 操作系统环境变量', note: '如 MYSQL_PASSWORD、SPRING_PROFILES_ACTIVE' },
+      { name: '5. application-{profile}.yml', note: 'jar 包外部（同级目录或 config/）高于 jar 包内部' },
+      { name: '6. application.yml', note: '公共基线配置，同样是外部高于内部' },
+      { name: '7. @PropertySource 与默认属性', tag: '最低优先级', note: '代码内声明的兜底默认值' }
+    ]
+  }
+]" />
 
-server:
-  port: 8080
-```
+Spring Boot 2.4+ 启动时由 `ConfigDataEnvironmentPostProcessor`（取代了早期的 `ConfigFileApplicationListener`）负责加载 `application.yml` 及对应 Profile 的配置文件并排序插入列表。理解了**“先命中先返回，而非物理覆盖”**这条机制，就能立刻推出两个极其关键的工程结论：
 
-`application-local.yml`：
+- **生产切换配置靠外部注入，不靠改代码重新打包**：命令行参数和操作系统环境变量永远排在 jar 包内 `application-prod.yml` 前面，Docker Compose 或 Kubernetes 只需注入环境变量即可无痛切换环境。
+- **外部配置文件高于内部**：把修改后的 `application.yml` 放在 jar 包同级的 `config/` 目录下，无需重新编译打包就能临时覆盖内置参数。
 
-```yaml
-spring:
-  datasource:
-    url: jdbc:mysql://localhost:3306/flashmart?useUnicode=true&characterEncoding=utf8
-    username: root
-    password: root
-  data:
-    redis:
-      host: localhost
-      port: 6379
-```
+## 多环境 Profile 激活与 `@Profile` 条件装配
 
-生产不要把密码写死在仓库：
+常规项目按 `application.yml`（公共配置）+ `application-local.yml`（本机开发）+ `application-prod.yml`（生产占位符）拆分。激活环境的方式包括启动参数 `--spring.profiles.active=prod` 或环境变量 `SPRING_PROFILES_ACTIVE=prod`。另外区分两个概念：`spring.profiles.active` 用于指定主激活环境，`spring.profiles.include` 用于追加附带生效的分组配置；在 Spring Boot 2.4+ 中，也可以用 `---` 在单个 YAML 文件内划分多文档块，配合 `spring.config.activate.on-profile: prod` 控制生效环境。
 
-```yaml
-spring:
-  datasource:
-    url: ${MYSQL_URL}
-    username: ${MYSQL_USERNAME}
-    password: ${MYSQL_PASSWORD}
-```
-
-## 底层：Environment 与 PropertySource
-
-Spring 把所有配置抽象成 `Environment`，它内部是一串**有序**的 `PropertySource`：
-
-```text
-Environment
-  -> MutablePropertySources（一个有序列表）
-       命令行参数 PropertySource
-       系统环境变量 PropertySource
-       JVM 系统属性 PropertySource
-       application-{profile}.yml 的 PropertySource
-       application.yml 的 PropertySource
-       ...
-```
-
-取一个配置值（`environment.getProperty("x")`）时，按列表顺序**从前往后找，第一个命中就返回**。这就是“优先级”的本质——不是谁覆盖谁的数据，而是谁排在前面先被找到。
-
-Spring Boot 启动时由 `ConfigDataEnvironmentPostProcessor`（取代了老版本的 `ConfigFileApplicationListener`）负责加载 `application.yml` / `application-{profile}.yml`，并按规则插入到这个列表里。
-
-## 配置优先级
-
-工程上先记住这个由高到低的顺序（高的先被找到，等于覆盖低的）：
-
-```text
-命令行参数 (--server.port=8081)
-SPRING_APPLICATION_JSON
-JVM 系统属性 (-Dxxx)
-操作系统环境变量
-application-{profile}.yml（项目外 > 项目内）
-application.yml（项目外 > 项目内）
-@PropertySource
-默认值
-```
-
-两个结论：
-
-- 同一个 key，命令行 / 环境变量永远能盖掉 jar 里的 yml。所以**生产切配置不是改代码里的 application-prod.yml，而是部署时注入环境变量**。
-- 项目外部（jar 同级目录、`config/` 目录）的配置文件优先级高于打进 jar 内的，方便不重新打包就改配置。
-
-## 激活 Profile
-
-本地启动：
-
-```text
---spring.profiles.active=local
-```
-
-命令行：
-
-```bash
-java -jar app.jar --spring.profiles.active=prod
-```
-
-环境变量：
-
-```bash
-SPRING_PROFILES_ACTIVE=prod
-```
-
-Docker Compose：
-
-```yaml
-services:
-  app:
-    image: flashmart-api
-    environment:
-      SPRING_PROFILES_ACTIVE: prod
-      MYSQL_URL: jdbc:mysql://mysql:3306/flashmart
-      MYSQL_USERNAME: flashmart
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
-```
-
-补充：`spring.profiles.active`（激活）和 `spring.profiles.include`（追加额外 profile）不同；新版还支持在单个文件里用 `---` 分多文档块，配合 `spring.config.activate.on-profile` 按 profile 生效。
-
-## @Profile 怎么生效
-
-`@Profile` 本质是一个条件注解，底层是 `ProfileCondition`（`@Conditional` 的一种）。容器在注册 BeanDefinition 阶段判断当前激活的 profile 是否匹配，不匹配的 Bean 直接不注册：
+在 Java 代码里，如果想让本地环境走 Mock 支付客户端、生产环境走真实支付客户端，可以用 `@Profile` 控制 Bean 注册：
 
 ```java
 @Configuration
@@ -142,82 +57,11 @@ public class PayConfig {
 }
 ```
 
-它和 `@ConditionalOnProperty` 的区别：`@Profile` 看激活的 profile，`@ConditionalOnProperty` 看某个配置项的值，后者更灵活，是 Spring Boot 自动配置的常用手段。
+`@Profile` 底层就是 `@Conditional(ProfileCondition.class)`，容器解析 `BeanDefinition` 时若发现当前激活的 Profile 不匹配，该 Bean 压根不会被注册。它与 [Spring Boot 自动配置](/notes/java-backend/spring-boot-autoconfig) 中常用的 `@ConditionalOnProperty` 的区别在于：前者按“环境名”粗粒度切换，后者按“具体配置项开关值”细粒度控制，后者在通用组件里更灵活。
 
-## @Value 和 @ConfigurationProperties
+## `@Value` 与 `@ConfigurationProperties` 的取舍
 
-少量配置可以用 `@Value`，底层是占位符解析（`PropertySourcesPlaceholderConfigurer` + `Environment`）：
-
-```java
-@Component
-public class JwtTokenProvider {
-
-    private final String secret;
-
-    public JwtTokenProvider(@Value("${flashmart.jwt.secret}") String secret) {
-        this.secret = secret;
-    }
-}
-```
-
-一组配置更推荐 `@ConfigurationProperties`，靠 `ConfigurationPropertiesBindingPostProcessor` 在 Bean 初始化时批量绑定：
-
-```java
-@ConfigurationProperties(prefix = "flashmart.jwt")
-public record JwtProperties(
-    String secret,
-    Duration accessTokenTtl,
-    Duration refreshTokenTtl
-) {
-}
-```
-
-启用：
-
-```java
-@ConfigurationPropertiesScan
-@SpringBootApplication
-public class FlashMartApplication {
-}
-```
-
-配置：
-
-```yaml
-flashmart:
-  jwt:
-    secret: ${JWT_SECRET}
-    access-token-ttl: 30m      # 自动转成 Duration
-    refresh-token-ttl: 7d
-```
-
-两者对比：
-
-| 对比 | `@Value` | `@ConfigurationProperties` |
-| --- | --- | --- |
-| 粒度 | 单个值 | 一组前缀 |
-| 类型安全 | 弱 | 强（自动类型转换） |
-| 校验 | 不方便 | 配合 `@Validated` + JSR-303 |
-| 松散绑定 | 不支持 | 支持 |
-| SpEL | 支持 | 不支持 |
-| IDE 提示 | 弱 | 强（配 metadata） |
-
-### 松散绑定（Relaxed Binding）
-
-`@ConfigurationProperties` 支持松散绑定，下面几种写法都能绑到字段 `accessTokenTtl`：
-
-```text
-access-token-ttl   （kebab-case，推荐）
-accessTokenTtl     （camelCase）
-access_token_ttl   （下划线）
-ACCESS_TOKEN_TTL   （大写，常用于环境变量）
-```
-
-这就是为什么环境变量 `FLASHMART_JWT_SECRET` 能绑到 `flashmart.jwt.secret`——而 `@Value("${...}")` 不支持这种松散匹配。
-
-## 配置校验
-
-关键配置启动时就要校验，不要等到用户登录时才发现 `JWT_SECRET` 没配。
+读取单个零散配置可以用 `@Value("${flashmart.jwt.secret}")`（底层依靠 `PropertySourcesPlaceholderConfigurer` 解析占位符），但只要属于同一业务模块的一组配置，**强烈推荐使用强类型的 `@ConfigurationProperties`**：
 
 ```java
 @Validated
@@ -226,149 +70,26 @@ public record JwtProperties(
     @NotBlank String secret,
     @NotNull Duration accessTokenTtl,
     @NotNull Duration refreshTokenTtl
-) {
-}
+) {}
 ```
 
-校验失败会让应用**启动直接失败**，这正是想要的——把问题暴露在发布期而不是运行期。
+配合启动类上的 `@ConfigurationPropertiesScan`，Spring 会通过 `ConfigurationPropertiesBindingPostProcessor` 在初始化阶段完成批量绑定，并自动将 `30m`、`7d` 这类人性化单位转换成 `java.time.Duration`。两者的核心差异如下：
 
-## 敏感配置
+| 对比维度 | `@Value` | `@ConfigurationProperties` |
+| --- | --- | --- |
+| 绑定粒度 | 单个字段 | 一整组同前缀配置对象（支持 Java `record` 不可变绑定） |
+| 松散绑定（Relaxed Binding） | 不支持 | **支持**（`access-token-ttl`、`accessTokenTtl`、`ACCESS_TOKEN_TTL` 自动等价映射） |
+| JSR-303 启动期校验 | 不支持 | 配合 `@Validated`，缺漏或非法配置在**启动期直接失败** |
+| SpEL 表达式 | 支持 | 不支持 |
 
-不要提交：
+正因为 `@ConfigurationProperties` 支持松散绑定，环境变量 `FLASHMART_JWT_ACCESS_TOKEN_TTL` 才能无缝绑定到 Java 字段 `accessTokenTtl`；而加上 `@Validated` 之后，如果生产环境忘了注入 `JWT_SECRET`，应用在启动阶段就会立刻报错退出，把隐患拦截在发版期而不是等到第一个用户登录时才炸雷。
 
-- 数据库生产密码。
-- Redis 密码。
-- JWT secret。
-- 第三方支付密钥。
-- 短信平台密钥。
-- OSS access key。
+## 敏感信息红线、命名规范与配置中心演进
 
-可以提交（占位符）：
+写配置文件时要守住三条硬纪律：
 
-```yaml
-jwt:
-  secret: ${JWT_SECRET}
-```
+1. **绝不把真实生产密钥提交进 Git**：数据库生产密码、Redis 密码、JWT Secret、第三方支付私钥、短信与 OSS AccessKey，仓库里的 `application-prod.yml` 只能写占位符（如 `secret: ${JWT_SECRET}`），本地开发用不入库的 `.env` 或仅放示例值的 `application-local.yml`。
+2. **配置命名带系统前缀与单位语义**：像 `flashmart.order.pay-timeout: 30m`、`flashmart.cache.product-detail-ttl: 10m` 一眼就能看出归属模块和单位；不要写 `timeout: 30`、`cacheTime: 10` 这种谁也不知道是秒还是分钟的裸名字。
+3. **区分 `local` / `dev` / `prod` 差异**：绝不能让生产环境继承本地的 `DEBUG` 日志、本地默认密码或敞开的 Swagger 文档。上线前建议写一个极简的 `ApplicationRunner` 打印当前激活的 `environment.getActiveProfiles()`（严禁打印密码与 Token），同时生产环境慎开 `/actuator/env`，防止暴露全部配置项。
 
-不能提交（真实值）：
-
-```yaml
-jwt:
-  secret: abc123-real-prod-secret
-```
-
-本地可以用 `.env` 或不进 Git 的 `application-local.yml`。如果 `application-local.yml` 要提交，就只能放示例值，不放真实密钥。
-
-## 配置命名
-
-推荐按业务前缀，含模块和单位语义：
-
-```yaml
-flashmart:
-  jwt:
-    access-token-ttl: 30m
-  order:
-    pay-timeout: 30m
-  cache:
-    product-detail-ttl: 10m
-```
-
-不要散落：
-
-```yaml
-tokenExpire: 30
-timeout: 30
-cacheTime: 10
-```
-
-配置名要能看出：属于哪个系统、哪个模块、单位是什么、默认值是否安全。
-
-## 本地、测试、生产差异
-
-| 配置 | local | dev | prod |
-| --- | --- | --- | --- |
-| 数据库 | 本机或 Docker | 测试库 | 生产库 |
-| Redis | 本机 | 测试 Redis | 生产 Redis |
-| 日志级别 | DEBUG 可接受 | INFO | INFO/WARN |
-| Flyway | 可自动跑 | 可自动跑 | 按发布流程 |
-| 第三方支付 | 沙箱 | 沙箱 | 真实渠道 |
-| Swagger | 开 | 开 | 谨慎开放 |
-
-不要让生产使用 local 的默认值。
-
-## 配置中心：bootstrap vs spring.config.import
-
-接 Nacos / Apollo 时，新老两种接入方式要分清：
-
-```text
-老方式（Spring Cloud < 2020）：bootstrap.yml + spring-cloud-starter-bootstrap
-  bootstrap 上下文先于 application 上下文加载，在里面配置中心地址
-
-新方式（Spring Boot 2.4+ 推荐）：application.yml 里用 spring.config.import
-  spring:
-    config:
-      import: "nacos:flashmart-${spring.profiles.active}.yml"
-```
-
-接入前要先约定：
-
-- namespace 区分环境。
-- group 区分系统或业务域。
-- dataId 命名稳定。
-- 敏感配置是否放配置中心。
-- 配置变更是否需要审批。
-
-配置中心不是万能的。数据库密码、支付密钥仍然要按安全策略管理。
-
-## 启动参数检查
-
-上线前至少确认：
-
-```text
-当前 profile 是什么
-数据库连到哪里
-Redis 连到哪里
-日志级别是什么
-端口是什么
-第三方接口是沙箱还是生产
-Flyway 是否会执行
-```
-
-可以在启动日志里打印非敏感摘要：
-
-```java
-@Component
-public class StartupProfileLogger implements ApplicationRunner {
-
-    private final Environment environment;
-
-    public StartupProfileLogger(Environment environment) {
-        this.environment = environment;
-    }
-
-    @Override
-    public void run(ApplicationArguments args) {
-        log.info("active profiles: {}", Arrays.toString(environment.getActiveProfiles()));
-    }
-}
-```
-
-不要打印密码、token、密钥。生产慎开 `/actuator/env`，它会暴露配置项。
-
-## 去空话检查
-
-- [ ] 能说清配置底层是 Environment + 有序 PropertySource，取值“先命中先返回”。
-- [ ] 能背出优先级大致顺序，知道命令行 / 环境变量能盖 jar 内 yml。
-- [ ] 知道 @Profile 是条件注解，不匹配的 Bean 不注册。
-- [ ] 能讲清 @Value 与 @ConfigurationProperties 的区别和松散绑定。
-- [ ] 关键配置用 @Validated 校验，启动期失败。
-- [ ] 生产密钥不提交 Git，靠环境变量 / 配置中心注入。
-- [ ] 配置名包含模块和单位语义。
-- [ ] 知道 bootstrap 与 spring.config.import 两种配置中心接入方式。
-- [ ] 上线前能确认 profile、DB、Redis、第三方渠道；不打印敏感信息。
-
-## 参考
-
-- [Spring Boot Externalized Configuration](https://docs.spring.io/spring-boot/reference/features/external-config.html)
-- [Spring Boot Profiles](https://docs.spring.io/spring-boot/reference/features/profiles.html)
-- [Spring Boot Type-safe Configuration Properties](https://docs.spring.io/spring-boot/reference/features/external-config.html#features.external-config.typesafe-configuration-properties)
+接入 [Nacos](/notes/java-backend/nacos) 或 Apollo 配置中心时，注意区分新老两代加载方式：Spring Cloud 2020 之前的老项目依赖 `bootstrap.yml` + `spring-cloud-starter-bootstrap` 启动引导上下文；**Spring Boot 2.4+ 官方推荐直接在 `application.yml` 中使用 `spring.config.import`**（例如 `spring.config.import: "nacos:flashmart-${spring.profiles.active}.yml"`），由统一的 ConfigData 机制加载。接入前提前约定好 `namespace`（隔离环境）、`group`（隔离业务域）、`dataId` 命名规范以及生产变更审批流。

@@ -5,320 +5,54 @@ sidebarTitle: MQ 可靠性
 
 # MQ 可靠性总览
 
-> MQ 可靠性不是某一个开关，而是一条链路：业务事务要产生消息，生产者要把消息送到 Broker，Broker 要安全保存，消费者要处理成功，业务还要能承受重复消息。
+消息可靠性不是某一个开关，而是覆盖 **业务数据库 → 生产者 → Exchange → Queue → 消费者 → 下游存储** 的全链路防御工程。只要其中任意一环裸奔，整条链路就会出现丢消息、幽灵消息或重复资损。
 
-## 消息链路
+## 端到端链路与各段失效点
 
-一条消息从生产到消费，大概经过这些节点：
+| 链路位置 | 典型故障 | 对应防线 |
+| :--- | :--- | :--- |
+| 本地数据库事务 | 订单回滚了，但 MQ 消息已发出；或提交后应用秒崩没来得及发 | `afterCommit` / **Outbox 本地消息表** |
+| Producer → Broker | 网络断连或 Broker 拒收，生产者以为发成功了 | **Publisher Confirm**（`correlated`） |
+| Exchange → Queue | 交换机不存在或 Routing Key 拼错，消息静默丢失 | `mandatory = true` + **`ReturnsCallback`** |
+| Broker Queue 存储 | 非持久化队列/消息在 Broker 重启后全部清空 | `durable` 交换机/队列 + `PERSISTENT` 消息 + **Quorum Queue** |
+| Consumer 消费 | 业务未跑完宕机丢消息，或异常后无限 `requeue` 打爆集群 | **Manual ACK** + 有限次延迟重试 + **DLQ** |
+| 业务落库 | Confirm 丢失重发、ACK 前宕机重投，导致重复扣款/发券 | **业务幂等**（唯一约束 / 消费日志 / 状态机） |
 
-```text
-业务代码
-  -> 本地数据库事务
-  -> 生产者发送消息
-  -> Exchange
-  -> Binding + Routing Key
-  -> Queue
-  -> Consumer
-  -> 业务处理
-  -> ack / nack
-```
+## 三种投递语义：为什么工程上追求“至少一次 + 幂等”
 
-每一段都有可能失败：
+- **At-Most-Once（最多一次）**：消息可能丢，绝不重复。典型代表是原生自动 ACK（刚推给消费者就删，没写库就宕机）。只适合允许少量丢失的日志与监控指标，严禁用于订单和资金。
+- **At-Least-Once（至少一次）**：消息尽量不丢，但允许重复。通过 Publisher Confirm + 持久化 + Manual ACK 实现，是 RabbitMQ 可靠业务的标准基线。
+- **Effectively-Once（业务上的恰好一次）**：物理网络上几乎不可能做到绝对“只发一次、只收一次”。工程里的正解是用 **MQ 层的至少一次 + 业务层的严格幂等**，让同一个 `orderId` 只能取消一次、同一个 `paymentNo` 只能入账一次、同一个 `(messageId, consumerName)` 只能成功消费一次，对外呈现“恰好生效一次”的最终效果。
 
-| 位置 | 可能的问题 |
-| --- | --- |
-| 本地事务 | 订单回滚了，但 MQ 消息已经发出 |
-| 发送过程 | 网络断开，生产者不知道消息有没有到 Broker |
-| Exchange | 交换机不存在，channel 被关闭 |
-| 路由 | routing key 写错，消息没有进入任何队列 |
-| Queue | 队列非持久化，Broker 重启后队列或消息没了 |
-| Consumer | 业务处理成功，但 ack 前消费者宕机 |
-| 业务逻辑 | MQ 重复投递，库存、积分、优惠券重复执行 |
-| 异常消息 | 消息一直失败，无限 requeue 打爆消费者 |
+::: tip 一个反直觉但关键的结论
+**可靠性越强，越容易产生重复消息。** 因为一旦出现超时或网络中断，系统宁可重发/重投也不敢冒险丢消息。所以生产者可靠性与消费者幂等永远是成对出现的。
+:::
 
-所以可靠性设计要按链路逐段兜。
+## 五道核心防线串讲
 
-## 三种投递语义
+<NoteFlow :steps="[
+  { title: '防线一：本地事务与消息发送一致', desc: '轻量场景用 afterCommit 避免事务回滚仍发消息；核心交易用 Outbox 本地消息表，把业务写入和事件记录放进同一个本地事务，彻底消灭“提交后发 MQ 前应用宕机”的断点。' },
+  { title: '防线二：Publisher Confirm 确认到达 Broker', desc: '调完 convertAndSend 绝不代表 Broker 收到。必须等 Broker 回传 confirm ack=true 才算交接成功；ack=false 或超时由 Outbox 退避重发。' },
+  { title: '防线三：Mandatory Return 确认进入队列', desc: 'Confirm 只管到 Exchange，不管有没有匹配的 Queue。开启 mandatory=true 并监听 ReturnsCallback，一旦收到 NO_ROUTE 立刻告警排查拓扑，不要盲目重试。' },
+  { title: '防线四：Broker 持久化三件套与高可用', desc: '配齐 durable exchange + durable queue + PERSISTENT message。核心集群优先采用基于 Raft 共识的 Quorum Queue（仲裁队列），配合磁盘/内存水位告警。' },
+  { title: '防线五：消费者事务提交后再 Manual ACK', desc: '严禁先 ACK 后写库。正确顺序是：收到消息 -> 本地事务（幂等判断 + 业务落库）-> 提交成功 -> basicAck；重复消息直接 ACK，可恢复失败进延迟重试，不可恢复失败进 DLQ。' }
+]" />
 
-### 最多一次
+### Broker 侧持久化三件套代码核对
 
-```text
-消息可能丢，但不会重复。
-```
-
-典型错误写法：
-
-```text
-消费者收到消息后自动 ack。
-业务还没处理完，进程挂了。
-消息已经被 Broker 删除。
-```
-
-这种适合日志、指标这类可以少量丢失的场景。
-
-不适合订单、支付、库存。
-
-### 至少一次
-
-```text
-消息尽量不丢，但可能重复。
-```
-
-RabbitMQ 做可靠业务时，通常追求的是这个语义。
-
-配套做法：
-
-```text
-生产者 confirm。
-消费者 manual ack。
-失败消息重试或进死信。
-业务幂等。
-```
-
-注意：
-
-```text
-至少一次 = 不丢优先，但要接受重复。
-```
-
-### 业务上的恰好一次
-
-严格意义上的“消息只投递一次、只处理一次”很难。
-
-工程里通常做的是：
-
-```text
-MQ 层至少一次。
-业务层幂等。
-最终效果看起来只成功一次。
-```
-
-比如：
-
-```text
-同一个 orderId 只能取消一次。
-同一个 paymentNo 只能支付成功一次。
-同一个 messageId + consumerName 只能消费成功一次。
-```
-
-这叫业务上的 effectively-once。
-
-## 可靠性的五道防线
-
-### 防线一：本地事务和消息发送一致
-
-错误写法：
-
-```text
-开启订单事务
-发送 MQ
-插入订单失败
-事务回滚
-消费者收到不存在的订单
-```
-
-第一步改进：
-
-```text
-订单事务提交后，在 afterCommit 里发送 MQ。
-```
-
-更强方案：
-
-```text
-订单事务内写业务数据 + 写 outbox。
-后台任务发送 outbox 消息。
-confirm 成功后标记 SENT。
-```
-
-`afterCommit` 解决的是：
-
-```text
-事务没提交，不发消息。
-```
-
-`outbox` 解决的是：
-
-```text
-事务提交后，发送 MQ 前应用崩溃。
-```
-
-### 防线二：生产者确认消息到达 Broker
-
-生产者不能认为：
-
-```text
-rabbitTemplate.convertAndSend() 调用了，消息就一定可靠。
-```
-
-网络可能断，Broker 可能拒绝，连接可能被阻塞。
-
-生产端要用：
-
-```text
-publisher confirm
-```
-
-Broker 接收并承担消息责任后，会给生产者确认。
-
-如果没有收到 confirm，就要按业务策略重试或交给 outbox 重新发送。
-
-### 防线三：确认消息路由到了队列
-
-publisher confirm 主要说明 Broker 接收了发布操作。
-
-但还要关心：
-
-```text
-消息有没有路由到任何队列？
-```
-
-如果 exchange 存在，但 routing key 写错，消息可能没有进入业务队列。
-
-要用：
-
-```text
-mandatory = true
-return callback
-```
-
-当消息无法路由时，Broker 会把消息 return 给生产者。
-
-生产者收到 return 后，通常不应该盲目重试，而要先排查：
-
-- exchange 是否正确。
-- routing key 是否正确。
-- binding 是否存在。
-- 队列是否声明成功。
-
-### 防线四：Broker 持久化和高可用
-
-可靠消息至少要考虑：
-
-```text
-durable exchange
-durable queue
-persistent message
-```
-
-意思是：
-
-```text
-交换机持久化。
-队列持久化。
-消息持久化。
-```
-
-但这还不等于绝对安全。
-
-如果 Broker 节点在消息真正落盘前崩溃，仍然可能丢消息。
-
-所以生产者要配合 publisher confirm。
-
-如果是生产核心链路，还要考虑：
-
-- quorum queue。
-- 集群部署。
-- 磁盘和内存告警。
-- 监控 ready、unacked、publish rate、deliver rate。
-
-### 防线五：消费者处理成功后再 ack
-
-消费者不能在业务处理前 ack。
-
-错误写法：
-
-```text
-收到消息
-  -> ack
-  -> 执行业务
-```
-
-如果 ack 后业务失败，消息已经被 Broker 删除。
-
-正确顺序：
-
-```text
-收到消息
-  -> 幂等判断
-  -> 执行业务事务
-  -> 事务提交成功
-  -> ack
-```
-
-如果业务失败：
-
-```text
-可恢复失败：
-    进入延迟重试。
-
-不可恢复失败：
-    进入死信队列。
-
-重复消息：
-    直接 ack。
-```
-
-## 可靠性不等于不重复
-
-这点很重要。
-
-可靠消息系统通常会让消息重复，而不是冒险丢消息。
-
-比如：
-
-```text
-消费者处理成功。
-ack 还没发出去。
-消费者宕机。
-Broker 重新投递。
-```
-
-这时消息会重复。
-
-再比如：
-
-```text
-生产者发送成功。
-Broker confirm 已经发出。
-网络断了，生产者没收到 confirm。
-生产者重新发送。
-```
-
-这时也会重复。
-
-所以：
-
-```text
-生产者可靠性越强，越可能带来重复消息。
-消费者必须幂等。
-```
-
-## Broker 侧配置要点
-
-### durable exchange
+虽然 Spring AMQP 发送普通消息时默认就是 `PERSISTENT`，核心链路仍建议显式声明清楚，不靠猜：
 
 ```java
 @Bean
 public DirectExchange orderExchange() {
-    return new DirectExchange("flashmart.order.exchange", true, false);
+    return new DirectExchange("flashmart.order.exchange", true, false); // durable = true
 }
-```
 
-第二个参数 `true` 表示 durable。
-
-### durable queue
-
-```java
 @Bean
 public Queue orderCreatedQueue() {
     return QueueBuilder.durable("flashmart.order.created.queue").build();
 }
-```
 
-### persistent message
-
-```java
 rabbitTemplate.convertAndSend(exchange, routingKey, event, message -> {
     message.getMessageProperties().setMessageId(event.eventId());
     message.getMessageProperties().setDeliveryMode(MessageDeliveryMode.PERSISTENT);
@@ -326,172 +60,52 @@ rabbitTemplate.convertAndSend(exchange, routingKey, event, message -> {
 });
 ```
 
-通常 Spring AMQP 发送普通消息时会有默认持久化行为，但核心消息不要只靠猜。
+## 按业务重要度做可靠性分级
 
-可以在发送时显式设置，或者统一配置消息转换器和后处理器。
+不要给站内信通知也套上全套 Outbox + Quorum Queue + 定时对账，过度设计只会拖慢迭代、放大运维成本。按三级治理最务实：
 
-## 典型可靠链路
+| 级别 | 典型业务 | 推荐配置组合 |
+| :--- | :--- | :--- |
+| **L1 普通通知类** | 站内信、刷新非核心缓存、普通行为日志 | Publisher Confirm 可选；Consumer Auto/Manual 按需；允许少量丢弃 |
+| **L2 常规业务事件** | 订单创建、支付通知、库存同步、发优惠券 | `afterCommit` + Publisher Confirm + Mandatory Return + Manual ACK + DLQ + 消费幂等 |
+| **L3 核心交易资金类** | 支付回调入账、退款、资金清结算流水 | **Outbox** + Publisher Confirm + Mandatory Return + **Quorum Queue** + Manual ACK + 消费日志 + 业务唯一约束 + DLQ + **兜底扫描与对账补偿** |
 
-如果是订单创建事件，可以这样设计：
+## 一条完整的订单创建可靠链路
 
-```text
-订单事务
-  -> 插入 orders
-  -> 插入 order_items
-  -> 扣减库存
-  -> 写 message_outbox(eventId, eventType, payload, NEW)
-  -> 提交事务
+<NoteTree :nodes="[
+  {
+    name: '1. 订单本地事务',
+    note: '原子写入 orders、order_items、扣减库存，同时插入 message_outbox(eventId, payload, NEW) 并提交'
+  },
+  {
+    name: '2. Outbox 异步发送器',
+    note: '定时扫描 NEW / RETRY 记录发往 RabbitMQ，等待 Publisher Confirm',
+    children: [
+      { name: 'confirm ack = true', note: '更新状态为 SENT' },
+      { name: 'confirm ack = false / 超时', note: '更新状态为 RETRY，等待退避重发（复用同一 eventId）' },
+      { name: 'return callback (NO_ROUTE)', note: '标记 ROUTE_FAILED 并立即告警，排查绑定关系' }
+    ]
+  },
+  {
+    name: '3. Broker 持久化存储',
+    note: 'durable exchange + durable/quorum queue + PERSISTENT message'
+  },
+  {
+    name: '4. 消费者安全落地',
+    note: 'Manual ACK + 消费日志表/业务唯一约束 + 本地事务提交后 basicAck；失败进入延迟重试或 DLQ，并监控 ready/unacked/dead-letter'
+  }
+]" />
 
-Outbox 发送器
-  -> 扫描 NEW / RETRY 消息
-  -> 发送 RabbitMQ
-  -> 等待 publisher confirm
-  -> confirm ack: 标记 SENT
-  -> confirm nack / timeout: 标记 RETRY
-  -> return: 标记 ROUTE_FAILED
+## 消息“凭空消失”时的 15 步排查法
 
-RabbitMQ
-  -> durable exchange
-  -> durable queue
-  -> persistent message
-
-消费者
-  -> manual ack
-  -> 消费日志表或业务唯一约束
-  -> 业务事务提交
-  -> ack
-  -> 失败进重试或死信
-```
-
-这条链路做到的是：
-
-```text
-消息大概率不丢。
-失败能重试。
-重复能幂等。
-异常能排查。
-```
-
-## 可靠性分级
-
-不是所有消息都要按最高级别做。
-
-### 普通通知类
-
-比如：
-
-- 发送站内信。
-- 刷新缓存。
-- 记录非核心日志。
-
-可以：
-
-```text
-publisher confirm 可选。
-consumer auto / manual ack 按场景。
-失败可少量丢弃。
-```
-
-### 业务事件类
-
-比如：
-
-- 订单创建。
-- 支付成功。
-- 库存扣减。
-- 发券。
-
-建议：
-
-```text
-publisher confirm。
-mandatory return。
-manual ack。
-死信队列。
-消费幂等。
-```
-
-### 核心交易类
-
-比如：
-
-- 支付回调。
-- 退款成功。
-- 资金流水。
-
-建议：
-
-```text
-outbox。
-publisher confirm。
-mandatory return。
-quorum queue。
-manual ack。
-消费日志。
-业务唯一约束。
-死信队列。
-兜底扫描。
-对账补偿。
-```
-
-## 排查可靠性问题
-
-消息“没了”时，不要只盯着消费者。
-
-按链路查：
-
-1. 业务事务有没有提交。
-2. 是否在事务提交前发送 MQ。
-3. 生产者有没有开启 publisher confirm。
-4. 是否收到 confirm ack。
-5. 是否收到 return callback。
-6. exchange、routing key、binding 是否正确。
-7. queue 是否 durable。
-8. message 是否 persistent。
-9. 队列 ready 数是否增加。
-10. 队列 unacked 数是否异常。
-11. 消费者 ack 模式是什么。
-12. 是否业务成功前就 ack。
-13. 失败消息是否无限 requeue。
-14. 是否进入死信队列。
-15. 消费幂等是否把消息直接忽略了。
-
-## 最小落地清单
-
-核心业务消息至少做到：
-
-```text
-生产者：
-  - afterCommit 或 outbox。
-  - publisher confirm。
-  - mandatory return。
-  - 稳定 eventId / messageId。
-
-Broker：
-  - durable exchange。
-  - durable queue。
-  - persistent message。
-  - 死信队列。
-
-消费者：
-  - manual ack。
-  - 业务成功后 ack。
-  - 失败进入重试或死信。
-  - 消费幂等。
-  - 监控 ready / unacked / dead-letter。
-```
-
-## 关联笔记
-
-- [Spring 事务同步与 MQ](/notes/rabbitmq/transaction-after-commit)
-- [RabbitMQ 死信队列](/notes/rabbitmq/dead-letter-queue)
-- [RabbitMQ 延迟队列](/notes/rabbitmq/delay-queue)
-- [MQ 消费幂等](/notes/rabbitmq/message-idempotency)
-- [RabbitMQ 生产者可靠性](/notes/rabbitmq/producer-reliability)
-- [RabbitMQ 消费者可靠性](/notes/rabbitmq/consumer-reliability)
-
-## 参考
-
-- [RabbitMQ Reliability Guide](https://www.rabbitmq.com/docs/reliability)
-- [RabbitMQ Consumer Acknowledgements and Publisher Confirms](https://www.rabbitmq.com/docs/confirms)
-- [RabbitMQ Publishers](https://www.rabbitmq.com/docs/publishers)
+发现下游没收到消息，不要只盯着消费者代码，顺着链路逐段排：
+1. 业务数据库事务到底有没有提交成功？
+2. 是否在事务提交前发了 MQ（或提交后发 MQ 时应用崩溃）？
+3. 生产者是否开启了 `publisher-confirm-type: correlated`？是否收到 `confirm ack`？
+4. 是否开启了 `mandatory` 并触发了 `ReturnsCallback`？
+5. Exchange、Routing Key、Binding 名称是否完全匹配？
+6. Queue 是否 `durable`？消息是否 `PERSISTENT`？Broker 期间是否重启过？
+7. 队列的 `Ready` 和 `Unacked` 指标是否异常？
+8. 消费者 ACK 模式是什么？是否存在“先 ACK 后写库”？
+9. 消费失败是否误用 `requeue=true` 无限循环，或已经掉进了死信队列（DLQ）？
+10. 是否被消费端幂等逻辑误判成重复消息直接忽略并 ACK 掉了？

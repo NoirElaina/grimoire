@@ -5,35 +5,23 @@ sidebarTitle: 工具调用
 
 # 工具调用
 
-Agent 接工具时，不要把重点放在“模型能不能调函数”。真正要做的是一层可控的执行系统：
+很多团队刚开始给 Agent 接工具时，习惯直接在调模型 SDK 的代码里写一堆 `if (toolName === 'read_file') { ... }`。工具一多，参数校验、权限拦截、工作区防穿越、日志脱敏和人工确认全揉成一团，改一处炸一片。
 
-```text
-Model tool call
-  -> Tool Registry
-  -> Tool Gate
-  -> Tool Dispatcher
-  -> Tool Execute
-  -> Result Normalize
-  -> Agent Loop
-```
+真正可维护的做法，是把工具层做成独立于大模型的**可控执行平面（Execution Plane）**，Agent 主循环只是它的一个调用方。一条请求从模型吐出到结果回填，严格穿过七道关卡：
 
-这篇只记工程实现：工具怎么定义、怎么拦截、怎么执行、怎么回填给模型。
+<NoteFlow :steps="[
+  { title: 'Tool Registry', desc: '按工具名查表定位定义，拦截模型编造的未注册工具' },
+  { title: 'Schema Parse', desc: '用 Zod 等运行时校验器核验参数类型与结构' },
+  { title: 'Tool Gate', desc: '结合风险等级与当前运行模式，裁决 allow / deny / confirm' },
+  { title: 'Tool Execute', desc: '在路径与网络边界约束下执行真实逻辑' },
+  { title: 'Result Normalize & Event', desc: '将成功或异常归一为受控摘要结构，同时发出 ToolEvent 供 UI 时间线与审计消费' }
+]" />
 
-## 先分清 3 类工具
+## 风险分层与核心类型契约
 
-工具要按风险分层，不要都当成普通函数。
+动手写代码前，先把工具按副作用拆成三个风险等级——`read`（读文件、搜代码，默认放行但仍限范围）、`write`（写文件、改配置，受工作区边界与运行模式管控）和 `external`（发消息、部署、调外部生产接口，默认需要确认与鉴权）。
 
-| 类型 | 示例 | 策略 |
-| --- | --- | --- |
-| `read` | 读文件、搜索代码、查文档 | 默认可放行，但仍要限制范围 |
-| `write` | 写文件、改配置、创建分支 | 需要工作区边界和模式控制 |
-| `external` | 发 Slack、部署、调用生产接口 | 通常需要确认、审计、鉴权 |
-
-后面的 Gate、日志、确认流程都依赖这个风险等级。
-
-## 最小类型定义
-
-可以先把工具合同写成这样：
+基于这套分层，我们用 TypeScript + Zod 勾勒出整个工具平面的核心契约：
 
 ```ts
 import { promises as fs } from 'node:fs'
@@ -41,7 +29,6 @@ import path from 'node:path'
 import { z, type ZodTypeAny } from 'zod'
 
 export type ToolRisk = 'read' | 'write' | 'external'
-
 export type ToolMode = 'read-only' | 'safe-write' | 'full-access'
 
 export type ToolContext = {
@@ -61,14 +48,13 @@ export type ToolDefinition<TSchema extends ZodTypeAny, TResult> = {
 }
 ```
 
-这里要注意两件事：
+把这里几个类型的职责讲透：
+- **`ToolContext`**：由宿主运行时注入的执行上下文（绝对不由模型传入）。它携带了物理隔离根目录 `workspaceRoot`、会话追踪 `sessionId`、用户身份 `userId`、当前权限模式 `mode`（只读、安全写、全权限）以及网络开关 `allowNetwork`。
+- **`ToolDefinition<TSchema, TResult>`**：利用泛型把 Zod 校验规则 `inputSchema` 和 `execute` 的强类型入参 `z.infer<TSchema>` 绑定在一起——编译期和运行期完全对齐。同时记住：**`inputSchema` 是暴露给模型的参数合同，而 `execute` 永远只留在 Host 内部**。
 
-- `inputSchema` 是模型可见的参数合同。
-- `execute` 是 Host 执行逻辑，不能直接暴露给模型。
+## 路径安全边界与读写工具实现
 
-## 路径工具先写边界
-
-读写文件类工具最容易出事故，先把路径限制写清楚：
+文件类工具最容易出目录穿越事故（比如模型传一个 `../../etc/passwd` 或 `../.env`）。记住：**Zod 校验通过 `{ path: string }` 只能证明参数是个字符串，绝不代表这个路径安全**。必须在 Host 侧写死物理路径校验：
 
 ```ts
 export function resolveWorkspacePath(workspaceRoot: string, inputPath: string) {
@@ -84,12 +70,12 @@ export function resolveWorkspacePath(workspaceRoot: string, inputPath: string) {
 }
 ```
 
-只读工具：
+`resolveWorkspacePath` 先把 `workspaceRoot` 和目标路径都归一化为绝对路径，再算 `path.relative(root, fullPath)`——只要相对路径以 `..` 开头，或者跨盘符变成了绝对路径，就说明已经逃逸出了工作区，直接抛错拦死。
+
+有了这把锁，再分别实现只读工具 `read_file` 和写入工具 `write_file`：
 
 ```ts
-const readFileInput = z.object({
-  path: z.string().min(1)
-})
+const readFileInput = z.object({ path: z.string().min(1) })
 
 export const readFileTool: ToolDefinition<
   typeof readFileInput,
@@ -102,18 +88,10 @@ export const readFileTool: ToolDefinition<
   async execute(args, context) {
     const fullPath = resolveWorkspacePath(context.workspaceRoot, args.path)
     const content = await fs.readFile(fullPath, 'utf-8')
-
-    return {
-      path: args.path,
-      content
-    }
+    return { path: args.path, content }
   }
 }
-```
 
-写工具：
-
-```ts
 const writeFileInput = z.object({
   path: z.string().min(1),
   content: z.string()
@@ -131,23 +109,18 @@ export const writeFileTool: ToolDefinition<
     if (context.mode === 'read-only') {
       throw new Error('write is not allowed in read-only mode')
     }
-
     const fullPath = resolveWorkspacePath(context.workspaceRoot, args.path)
     await fs.writeFile(fullPath, args.content, 'utf-8')
-
-    return {
-      path: args.path,
-      bytes: Buffer.byteLength(args.content, 'utf-8')
-    }
+    return { path: args.path, bytes: Buffer.byteLength(args.content, 'utf-8') }
   }
 }
 ```
 
-注意：schema 只能证明参数形状对，不能证明路径安全。路径安全必须在 Host 侧做。
+注意到 `writeFileTool.execute` 内部即便经过了外层 Gate，依然做了一次 `context.mode === 'read-only'` 的纵深兜底，并且只返回 `{ path, bytes }` 而不是把刚写完的整份大文件内容又塞回上下文。
 
-## Tool Registry
+## Tool Registry、模型投影与 Tool Gate
 
-不要在 Agent Loop 里手写 `if toolName === ...`。工具应该统一注册：
+所有工具统一收拢到 **`ToolRegistry`** 里管理，彻底消灭主循环里的 `if/else` 分发。`register` 防止同名覆盖，`get` 拦截未知工具，`pick(names)` 让不同 Agent 可以共享同一个工具库、却只暴露各自被授权的子集：
 
 ```ts
 export type AnyToolDefinition = ToolDefinition<ZodTypeAny, unknown>
@@ -159,16 +132,12 @@ export class ToolRegistry {
     if (this.tools.has(tool.name)) {
       throw new Error(`duplicate tool: ${tool.name}`)
     }
-
     this.tools.set(tool.name, tool)
   }
 
   get(name: string) {
     const tool = this.tools.get(name)
-    if (!tool) {
-      throw new Error(`unknown tool: ${name}`)
-    }
-
+    if (!tool) throw new Error(`unknown tool: ${name}`)
     return tool
   }
 
@@ -180,20 +149,7 @@ export class ToolRegistry {
     return names.map((name) => this.get(name))
   }
 }
-```
 
-Registry 的作用：
-
-- Agent 可以按名字拿工具。
-- UI 可以展示当前可用工具。
-- Dispatcher 可以统一找到执行函数。
-- 不同 Agent 可以共享同一批工具，只是暴露列表不同。
-
-## 模型只应该看到工具描述
-
-模型不应该看到 `execute`，只需要看到工具名、描述和参数：
-
-```ts
 export function toModelTool(tool: AnyToolDefinition) {
   return {
     name: tool.name,
@@ -203,12 +159,9 @@ export function toModelTool(tool: AnyToolDefinition) {
 }
 ```
 
-这个映射层很重要。
-工具定义是 Host 内部对象，模型可见的是工具合同。
+其中 `toModelTool` 是 Host 与大模型之间的**投影边界**：它只剥离出 `name`、`description` 和 `inputSchema` 发给模型 API，把 `risk`、`execute` 等宿主内部实现彻底隐藏起来。
 
-## Tool Gate
-
-Gate 只回答一个问题：这个工具调用现在能不能执行？
+紧接着是 **`Tool Gate`（权限闸门）**，它只回答一个纯粹的问题——“在当前 `ToolContext` 下，这个工具是直接放行（`allow`）、直接拒绝（`deny`），还是暂停等人确认（`confirm`）？”：
 
 ```ts
 export type ToolDecision =
@@ -220,19 +173,15 @@ export function checkToolPermission(
   tool: AnyToolDefinition,
   context: ToolContext
 ): ToolDecision {
-  if (tool.risk === 'read') {
-    return { action: 'allow' }
-  }
+  if (tool.risk === 'read') return { action: 'allow' }
 
   if (tool.risk === 'write') {
     if (context.mode === 'read-only') {
       return { action: 'deny', reason: 'current mode is read-only' }
     }
-
     if (context.mode === 'safe-write') {
       return { action: 'confirm', reason: 'write tool requires confirmation' }
     }
-
     return { action: 'allow' }
   }
 
@@ -240,7 +189,6 @@ export function checkToolPermission(
     if (!context.allowNetwork) {
       return { action: 'deny', reason: 'network access is disabled' }
     }
-
     return { action: 'confirm', reason: 'external side effect requires confirmation' }
   }
 
@@ -248,17 +196,11 @@ export function checkToolPermission(
 }
 ```
 
-常见策略：
+这种基于联合类型（Discriminated Union）的 `ToolDecision` 设计，配合兜底的 `deny`，保证任何新增的风险枚举在漏配策略时默认安全拒绝（Fail-Closed）。
 
-- `read`：可直接执行。
-- `write + read-only`：直接拒绝。
-- `write + safe-write`：需要确认。
-- `external`：默认确认。
-- 生产环境副作用：最好再加审计和二次鉴权。
+## 统一结果归一、事件流与 ToolDispatcher
 
-## 统一工具结果
-
-不同工具返回的数据结构一定不同，所以要先归一：
+如果 Dispatcher 写得太薄（只是包了一层 `tool.execute(args)`），异常处理、裁剪和日志就会散落到各处。生产级的 **`ToolDispatcher`** 会把结果归一（`NormalizedToolResult`）、事件广播（`ToolEvent`）和全流程拦截收口到一个类里：
 
 ```ts
 export type ToolErrorType =
@@ -268,75 +210,23 @@ export type ToolErrorType =
   | 'execution_failed'
 
 export type NormalizedToolResult =
-  | {
-      ok: true
-      summary: string
-      data?: unknown
-    }
-  | {
-      ok: false
-      errorType: ToolErrorType
-      summary: string
-      data?: unknown
-    }
+  | { ok: true; summary: string; data?: unknown }
+  | { ok: false; errorType: ToolErrorType; summary: string; data?: unknown }
+
+export type ToolEvent =
+  | { type: 'tool_start'; toolCallId: string; toolName: string; args: unknown }
+  | { type: 'tool_success'; toolCallId: string; toolName: string; summary: string }
+  | { type: 'tool_error'; toolCallId: string; toolName: string; errorType: ToolErrorType; summary: string }
+
+export type ToolEventSink = (event: ToolEvent) => void
 
 function summarizeResult(result: unknown) {
-  if (typeof result === 'string') {
-    return result.slice(0, 1000)
-  }
-
-  return JSON.stringify(result).slice(0, 1000)
+  const raw = typeof result === 'string' ? result : JSON.stringify(result)
+  return raw.slice(0, 1000)
 }
 ```
 
-给模型回填时，不要把几万行日志或大 JSON 原样塞回上下文。
-
-## Tool Event
-
-事件用于 UI 时间线、调试和审计：
-
-```ts
-export type ToolEvent =
-  | {
-      type: 'tool_start'
-      toolCallId: string
-      toolName: string
-      args: unknown
-    }
-  | {
-      type: 'tool_success'
-      toolCallId: string
-      toolName: string
-      summary: string
-    }
-  | {
-      type: 'tool_error'
-      toolCallId: string
-      toolName: string
-      errorType: ToolErrorType
-      summary: string
-    }
-
-export type ToolEventSink = (event: ToolEvent) => void
-```
-
-后面要接 SSE 时，这些事件可以直接映射成：
-
-- `tool_start`
-- `tool_result`
-- `error`
-
-## Tool Dispatcher
-
-Dispatcher 是工具系统的统一入口。它负责：
-
-1. 找工具
-2. 校验参数
-3. 走 Gate
-4. 执行工具
-5. 捕获异常
-6. 归一结果
-7. 发事件
+`summarizeResult` 卡死了回填摘要的长度上限，避免几万行日志直接炸穿上下文；`ToolEvent` 则是后续对接前端 SSE 时间线和审计日志的标准事件源。接着看 **`ToolDispatcher.dispatch`** 如何把七步串联起来：
 
 ```ts
 export type ToolDispatchInput = {
@@ -354,7 +244,6 @@ export class ToolDispatcher {
 
   async dispatch(input: ToolDispatchInput): Promise<NormalizedToolResult> {
     let tool: AnyToolDefinition
-
     try {
       tool = this.registry.get(input.toolName)
     } catch (error) {
@@ -366,34 +255,20 @@ export class ToolDispatcher {
     }
 
     const parsed = tool.inputSchema.safeParse(input.args)
-
     if (!parsed.success) {
-      return {
-        ok: false,
-        errorType: 'invalid_args',
-        summary: parsed.error.message
-      }
+      return { ok: false, errorType: 'invalid_args', summary: parsed.error.message }
     }
 
     const decision = checkToolPermission(tool, input.context)
-
     if (decision.action === 'deny') {
-      return {
-        ok: false,
-        errorType: 'permission_denied',
-        summary: decision.reason
-      }
+      return { ok: false, errorType: 'permission_denied', summary: decision.reason }
     }
-
     if (decision.action === 'confirm') {
       return {
         ok: false,
         errorType: 'needs_confirmation',
         summary: decision.reason,
-        data: {
-          toolName: input.toolName,
-          args: parsed.data
-        }
+        data: { toolName: input.toolName, args: parsed.data }
       }
     }
 
@@ -407,22 +282,15 @@ export class ToolDispatcher {
     try {
       const result = await tool.execute(parsed.data, input.context)
       const summary = summarizeResult(result)
-
       this.emit?.({
         type: 'tool_success',
         toolCallId: input.toolCallId,
         toolName: input.toolName,
         summary
       })
-
-      return {
-        ok: true,
-        summary,
-        data: result
-      }
+      return { ok: true, summary, data: result }
     } catch (error) {
       const summary = error instanceof Error ? error.message : String(error)
-
       this.emit?.({
         type: 'tool_error',
         toolCallId: input.toolCallId,
@@ -430,23 +298,17 @@ export class ToolDispatcher {
         errorType: 'execution_failed',
         summary
       })
-
-      return {
-        ok: false,
-        errorType: 'execution_failed',
-        summary
-      }
+      return { ok: false, errorType: 'execution_failed', summary }
     }
   }
 }
 ```
 
-Agent Loop 不应该自己做 schema parse、权限判断和异常捕获。
-这些都应该收口到 Dispatcher。
+注意 `safeParse` 而不是 `parse`：参数不合法时它不会抛出异常中断主循环，而是干净地返回 `errorType: 'invalid_args'`，方便模型下一轮自我修正。
 
-## Agent Loop 怎么接
+## 接入 Agent Loop 与确认中断
 
-先约定模型返回结构：
+有了厚实的 `ToolDispatcher`，Agent 主循环（`runToolAwareAgent`）就变得极其干净——它完全不用关心参数怎么校验、权限怎么判、异常怎么抓，只管在 `turn` 上限内推动对话、遇到 `needs_confirmation` 时立即把控制权交还给宿主：
 
 ```ts
 export type ChatMessage =
@@ -456,12 +318,7 @@ export type ChatMessage =
 
 export type ModelResponse =
   | { type: 'final'; text: string }
-  | {
-      type: 'tool_call'
-      toolCallId: string
-      toolName: string
-      args: unknown
-    }
+  | { type: 'tool_call'; toolCallId: string; toolName: string; args: unknown }
 
 export type ModelGateway = {
   generate: (input: {
@@ -469,11 +326,7 @@ export type ModelGateway = {
     tools: Array<ReturnType<typeof toModelTool>>
   }) => Promise<ModelResponse>
 }
-```
 
-再把 Dispatcher 接进循环：
-
-```ts
 export async function runToolAwareAgent(params: {
   model: ModelGateway
   dispatcher: ToolDispatcher
@@ -481,9 +334,7 @@ export async function runToolAwareAgent(params: {
   context: ToolContext
   userInput: string
 }) {
-  const messages: ChatMessage[] = [
-    { role: 'user', content: params.userInput }
-  ]
+  const messages: ChatMessage[] = [{ role: 'user', content: params.userInput }]
 
   for (let turn = 0; turn < 8; turn += 1) {
     const response = await params.model.generate({
@@ -492,10 +343,7 @@ export async function runToolAwareAgent(params: {
     })
 
     if (response.type === 'final') {
-      return {
-        type: 'final' as const,
-        text: response.text
-      }
+      return { type: 'final' as const, text: response.text }
     }
 
     const toolResult = await params.dispatcher.dispatch({
@@ -515,11 +363,7 @@ export async function runToolAwareAgent(params: {
       }
     }
 
-    messages.push({
-      role: 'assistant',
-      content: `Tool call: ${response.toolName}`
-    })
-
+    messages.push({ role: 'assistant', content: `Tool call: ${response.toolName}` })
     messages.push({
       role: 'tool',
       toolCallId: response.toolCallId,
@@ -531,107 +375,6 @@ export async function runToolAwareAgent(params: {
 }
 ```
 
-这里有几个关键点：
+当 `runToolAwareAgent` 返回 `needs_confirmation` 时，宿主向用户展示待执行工具名、理由和参数；用户批准后，宿主再用放行后的上下文重放该工具或续跑循环。同时每次调度都应记录脱敏后的审计日志（至少包含 `sessionId`、`toolCallId`、`toolName`、`risk`、`decision`、`durationMs`、`ok`、`errorType` 和 `summary`，绝不默认明文落盘密钥或完整生产报文）。
 
-- 必须有 turn 上限。
-- 工具结果必须作为 `tool` 消息回填。
-- 需要确认的工具不要自动执行。
-- 工具失败也可以回填给模型，让模型尝试修正参数或解释失败。
-
-## 确认流程怎么做
-
-当 Dispatcher 返回 `needs_confirmation` 时，不要继续跑模型。先把控制权交还给 Host：
-
-```ts
-const result = await runToolAwareAgent({
-  model,
-  dispatcher,
-  tools,
-  context: {
-    workspaceRoot,
-    sessionId,
-    mode: 'safe-write',
-    allowNetwork: false
-  },
-  userInput
-})
-
-if (result.type === 'needs_confirmation') {
-  return {
-    type: 'ask_user',
-    question: `是否允许执行工具 ${result.toolName}？`,
-    reason: result.summary,
-    args: result.args
-  }
-}
-```
-
-用户确认后，可以用更高权限的 `context` 重新执行这一条工具调用，或者把确认结果作为消息继续交给 Agent。
-
-## 工具日志记什么
-
-至少记录这些字段：
-
-| 字段 | 说明 |
-| --- | --- |
-| `sessionId` | 哪一次会话 |
-| `toolCallId` | 哪一次工具调用 |
-| `toolName` | 调了什么工具 |
-| `risk` | 风险级别 |
-| `decision` | allow / deny / confirm |
-| `durationMs` | 执行耗时 |
-| `ok` | 是否成功 |
-| `errorType` | 失败类型 |
-| `summary` | 给人看的摘要 |
-
-日志不要默认记录完整参数和完整返回。
-外部工具、密钥、生产数据要做脱敏。
-
-## 常见坑
-
-### 1. 把工具等同于函数
-
-工具不是函数表。工具要有 schema、风险等级、权限策略、执行上下文和结果归一化。
-
-### 2. 让模型直接控制副作用
-
-模型可以提出“想做什么”，但不能绕过 Host 直接执行写文件、发消息、部署这类操作。
-
-### 3. 只做参数校验，不做资源边界
-
-`{ path: string }` 校验通过，不代表这个路径能读写。
-路径、网络、数据库、外部系统都要有边界。
-
-### 4. 工具结果原样塞回上下文
-
-大日志、大 JSON、HTML、二进制内容都可能污染上下文。
-给模型的是摘要和必要数据，不是原始垃圾桶。
-
-### 5. 没有 tool call id
-
-没有 `toolCallId`，前端时间线、日志排查、模型回填都会变得混乱。
-
-### 6. 没有最大轮数
-
-模型可能反复修参数、反复调用同一个工具。
-Agent Loop 必须有 turn 上限。
-
-### 7. Dispatcher 太薄
-
-如果 Dispatcher 只是 `tool.execute(args)`，那后面权限、日志、确认、错误处理都会散落到各处。
-
-## 推荐落地顺序
-
-1. 定义 `ToolDefinition`、`ToolContext`、`ToolRisk`。
-2. 写 `ToolRegistry`。
-3. 写只读工具，例如 `read_file`。
-4. 写路径边界，例如 `resolveWorkspacePath()`。
-5. 写写入工具，例如 `write_file`。
-6. 写 `ToolGate`。
-7. 写 `NormalizedToolResult`。
-8. 写 `ToolDispatcher`。
-9. 给 Dispatcher 接 `ToolEvent`。
-10. 最后接 Agent Loop。
-
-不要一开始就把工具调用塞进模型 SDK 的调用代码里。
-先把工具层做成独立执行平面，Agent 只是它的一个调用方。
+在实际项目里从零搭建这套体系，按这个顺序最顺手：先定 `ToolDefinition / ToolContext / ToolRisk` -> 写 `ToolRegistry` -> 实现只读工具与 `resolveWorkspacePath()` -> 实现写工具 -> 补 `ToolGate` -> 写 `NormalizedToolResult` -> 封装 `ToolDispatcher` 并接上 `ToolEvent` -> 最后才把整套执行平面挂进 Agent Loop。

@@ -5,13 +5,11 @@ sidebarTitle: Java 后端接入
 
 # MySQL 与 Java 后端
 
-> Java 后端接 MySQL，重点不是能不能查库，而是连接池、事务边界、Mapper SQL、分页、异常转换、缓存一致性和迁移脚本能不能一起工作。
+SQL 写得再漂亮，落到 Java 工程里如果连接池配错、时区偏移、事务失效、异常直接透传给前端、或者缓存和 MQ 在事务提交前就提前触发，线上一样会出大事故。这篇笔记把 Spring Boot + MyBatis + HikariCP + Flyway 接入 MySQL 的整条工程边界拆清楚。
 
-## 连接池配置
+## 连接池与 JDBC URL 配置
 
-Spring Boot 默认常用 HikariCP。
-
-基础配置：
+Spring Boot 默认内置 **HikariCP** 连接池。它之所以比老牌连接池快，核心在于内部使用无锁并发容器 `ConcurrentBag`（优先复用当前线程刚归还的 `ThreadLocal` 连接，大幅减少锁竞争）以及字节码精简代理。
 
 ```yaml
 spring:
@@ -27,62 +25,19 @@ spring:
       max-lifetime: 1800000
 ```
 
-关注：
-
-| 配置 | 含义 |
+| 参数 | 含义与底层考量 |
 | --- | --- |
-| `maximum-pool-size` | 最大连接数 |
-| `minimum-idle` | 最小空闲连接 |
-| `connection-timeout` | 获取连接超时时间 |
-| `idle-timeout` | 空闲连接保留时间 |
-| `max-lifetime` | 连接最大生命周期 |
+| `maximum-pool-size` | 连接池允许的最大物理连接数。绝不要盲目调大——SQL 慢或事务长时，调大连接池只会把更多并发请求同时压向数据库导致 CPU 打满雪崩 |
+| `minimum-idle` | 池内保持的最小空闲连接数，防止流量突增时临时建连触发 TCP + MySQL 认证延迟 |
+| `connection-timeout` | 业务线程等待借出连接的最长时间（3000ms）。超时立刻抛 `SQLTransientConnectionException`，实现快速失败 |
+| `idle-timeout` | 超出 `minimum-idle` 的空闲连接存活超过 10 分钟后被回收 |
+| `max-lifetime` | 单条连接最大存活时间（30 分钟），**必须略小于 MySQL 服务端的 `wait_timeout`**，避免拿到服务端已单方面断开的“僵尸连接” |
 
-不要盲目把连接池调大。
+JDBC URL 里有三个参数不要省：`useUnicode=true`、`characterEncoding=utf8`（MySQL 8 驱动会自动映射到 `utf8mb4`）以及 **`serverTimezone=Asia/Shanghai`**。线上极容易踩“数据库存的时间、Java `LocalDateTime` 和前端展示相差 8 小时”的坑，根治做法是全链路统一：**数据库字段用 `datetime`、Java 实体用 `LocalDateTime`、接口序列化格式统一、操作系统与数据库时区统一为 `Asia/Shanghai`**。
 
-如果 SQL 慢或事务长，调大连接池只会让更多请求同时压数据库。
+## MyBatis 分层、Wrapper 与 XML 的取舍
 
-## URL 参数
-
-常见：
-
-```text
-serverTimezone=Asia/Shanghai
-characterEncoding=utf8
-useUnicode=true
-```
-
-如果使用 MySQL 8 驱动，很多默认值已经比老版本好，但项目里仍要明确：
-
-- 字符集。
-- 时区。
-- 数据库名。
-- 连接超时。
-
-时区问题很常见：
-
-```text
-数据库时间、Java LocalDateTime、前端展示时间不一致。
-```
-
-核心业务时间建议：
-
-- 数据库字段用 `datetime`。
-- Java 用 `LocalDateTime`。
-- 接口格式统一。
-- 服务器和数据库时区统一。
-
-## MyBatis Mapper 分层
-
-推荐结构：
-
-```text
-controller
-  -> service
-  -> mapper
-  -> xml
-```
-
-Mapper 接口：
+标准调用链路是 **`Controller -> Service -> Mapper -> XML`**。Mapper 接口不只是声明方法签名，它的 Javadoc 应该写清楚业务语义、依赖索引、并发条件和受影响行数（`affected`）的含义：
 
 ```java
 public interface OrderMapper {
@@ -96,14 +51,16 @@ public interface OrderMapper {
     /**
      * 支付订单。
      *
-     * <p>使用 status 和 pay_expire_time 做并发条件保护。</p>
+     * <p>并发控制：只有待支付且未过期订单才能更新成功。</p>
+     * <p>返回值：1 表示支付状态更新成功，0 表示订单状态已变化或已过期。</p>
+     * <p>索引：通过主键 id 定位订单。</p>
      */
     int payOrder(@Param("userId") Long userId,
                  @Param("orderId") Long orderId);
 }
 ```
 
-XML：
+这里的 **`@Param`** 注解会被 MyBatis 的 `ParamNameResolver` 解析，把多参数封装成以注解值为 Key 的 `ParamMap`，确保 XML 里可以稳定用 `#{orderId}`、`#{userId}` 取值；XML 里的 `#{...}` 会被编译成 JDBC `PreparedStatement` 占位符 `?`，彻底防止 SQL 注入：
 
 ```xml
 <update id="payOrder">
@@ -118,18 +75,9 @@ XML：
 </update>
 ```
 
-Mapper 注释不是装饰。
+### Wrapper 还是 XML？划清边界
 
-它要说明：
-
-- 这条 SQL 用于哪个业务。
-- 依赖哪个索引。
-- 是否有并发条件。
-- 返回值 `affected` 怎么解释。
-
-## Wrapper 和 XML 怎么选
-
-### Wrapper 适合简单单表
+MyBatis-Plus 提供了 **`Wrappers`** 工厂类和 **`LambdaQueryWrapper<T>`**，后者通过解析 Java 方法引用的 `SerializedLambda` 自动提取数据库列名，编译期就能防拼写错误，非常适合简单单表 CRUD 与排序：
 
 ```java
 LambdaQueryWrapper<OrderEntity> wrapper = Wrappers.lambdaQuery(OrderEntity.class)
@@ -139,13 +87,9 @@ LambdaQueryWrapper<OrderEntity> wrapper = Wrappers.lambdaQuery(OrderEntity.class
         .last("limit 20");
 ```
 
-适合：
+（注意 `.last(...)` 是直接拼接原生 SQL，**绝不能拼接用户外部入参**，否则会引入 SQL 注入。）
 
-- 简单条件。
-- 简单排序。
-- 简单 CRUD。
-
-### XML 适合复杂 SQL
+一旦遇到多条件动态组合、`JOIN`、聚合统计、自定义返回列或需要做 `EXPLAIN` 精细调优的 SQL，必须果断放进 XML，不要用二十行 Wrapper 链式调用硬拼：
 
 ```xml
 <select id="selectAdminOrderPage" resultType="OrderListVO">
@@ -171,21 +115,9 @@ LambdaQueryWrapper<OrderEntity> wrapper = Wrappers.lambdaQuery(OrderEntity.class
 </select>
 ```
 
-适合：
+## 事务边界、返回值校验与异常翻译
 
-- 多条件查询。
-- join。
-- 聚合。
-- 自定义字段。
-- 需要明确 SQL 结构。
-
-不要用二十行 Wrapper 硬拼复杂 SQL。
-
-后面排查时很难读。
-
-## 事务边界
-
-事务放 Service。
+### 事务收口在 Service 层
 
 ```java
 @Service
@@ -205,70 +137,39 @@ public class OrderServiceImpl implements OrderService {
 }
 ```
 
-不要：
+这里三个注解配合得非常紧凑：**`@Service`** 将类交给 Spring 容器并生成代理；Lombok 的 **`@RequiredArgsConstructor`** 自动为所有 `final` 字段生成构造器实现构造器注入（比字段 `@Autowired` 更利于单元测试和不可变性）；**`@Transactional(rollbackFor = Exception.class)`** 声明事务边界并确保任何 `Exception` 都触发回滚。
 
-```text
-Controller 开事务。
-Mapper 开事务。
-私有方法上写 @Transactional。
-同类内部调用事务方法。
-```
+绝不要在 Controller 或 Mapper 上开事务，也必须避开 Spring 事务五大经典失效场景：**同类内部自调用（绕过代理）、方法不是 `public`、异常被 `catch` 吞掉未重新抛出、抛出受检异常但未写 `rollbackFor = Exception.class`、类本身未被 Spring 容器托管**。
 
-事务失效常见：
+### 条件更新必须校验影响行数
 
-- 自调用。
-- 方法不是 public。
-- 异常被 catch 后吞掉。
-- checked exception 没配置 rollbackFor。
-- 类没有被 Spring 管理。
-
-## 更新要看影响行数
-
-支付订单：
+对状态机和库存扣减这类条件更新来说，Mapper 返回的 `int affected` 就是数据库给出的并发裁决结果，千万不能只调不看返回值：
 
 ```java
 int affected = orderMapper.payOrder(userId, orderId);
 if (affected == 0) {
     throw new BusinessException("订单已超时或当前状态不可支付");
 }
-```
 
-库存扣减：
-
-```java
-int affected = stockMapper.deduct(productId, quantity);
-if (affected == 0) {
+int stockAffected = stockMapper.deduct(productId, quantity);
+if (stockAffected == 0) {
     throw new BusinessException("库存不足");
 }
 ```
 
-不要写成：
+### 数据库异常翻译成业务语义
+
+绝不能把原生 `SQLException` 或堆栈信息原样抛给前端。Spring 的 JDBC 异常体系已经帮我们把底层 MySQL 错误码翻译成了标准数据访问异常，业务层只需精准捕获并转成业务提示（日志里保留技术堆栈，响应里给用户可读提示）：
 
 ```java
-orderMapper.payOrder(userId, orderId);
-```
-
-然后不看返回值。
-
-对条件更新来说，影响行数就是并发结果。
-
-## 异常转换
-
-数据库异常不要原样丢给前端。
-
-唯一键冲突：
-
-```java
+// 唯一键冲突：MySQL 1062 -> Spring DuplicateKeyException
 try {
     userMapper.insert(user);
 } catch (DuplicateKeyException exception) {
     throw new BusinessException("手机号已被注册");
 }
-```
 
-死锁：
-
-```java
+// 死锁回滚：MySQL 1213 -> Spring DeadlockLoserDataAccessException
 try {
     orderService.cancelOrder(command);
 } catch (DeadlockLoserDataAccessException exception) {
@@ -276,25 +177,11 @@ try {
 }
 ```
 
-应用日志里要保留技术细节。
+## 游标分页、批量分批与生产 SQL 日志
 
-前端响应要返回业务语义。
+### 用游标分页替代深翻页
 
-## 分页写法
-
-普通小分页：
-
-```sql
-select id, order_no, status, create_time
-from orders
-where user_id = #{userId}
-order by create_time desc
-limit #{offset}, #{size}
-```
-
-大数据深分页不推荐。
-
-游标分页：
+普通小分页 `limit #{offset}, #{size}` 在数据量大、用户翻到第 10000 页时会扫描并丢弃海量行。面向 C 端和滚动加载的接口，直接设计游标分页 SQL（配合 `idx_orders_user_time(user_id, create_time)`）：
 
 ```sql
 select id, order_no, status, create_time
@@ -305,7 +192,7 @@ order by create_time desc
 limit #{size}
 ```
 
-后端 DTO：
+Java 17+ 可以用简洁不可变的 **`record`** 类型定义请求与响应 DTO（自动生成构造器、访问器、`equals`/`hashCode`/`toString`）：
 
 ```java
 public record CursorPageRequest(
@@ -313,11 +200,7 @@ public record CursorPageRequest(
         Integer size
 ) {
 }
-```
 
-响应：
-
-```java
 public record CursorPageResponse<T>(
         List<T> records,
         LocalDateTime nextCursor,
@@ -326,11 +209,9 @@ public record CursorPageResponse<T>(
 }
 ```
 
-不要让前端无限跳到第 10000 页。
+### 批量插入必须限制单批大小
 
-## 批量操作
-
-批量插入：
+MyBatis XML 里用 `<foreach>` 生成多值 `INSERT` 能把几百次网络往返合并为一次：
 
 ```xml
 <insert id="batchInsert">
@@ -351,14 +232,7 @@ public record CursorPageResponse<T>(
 </insert>
 ```
 
-注意：
-
-- 批量大小要限制。
-- 不要一次插入几十万行。
-- 大批量任务用分批。
-- 失败要能重试。
-
-分批处理：
+但千万不要一次塞几十万行——不仅会撑爆 MySQL 的 `max_allowed_packet` 报文上限，还会产生超大事务锁住大量行和 Binlog 缓冲区。用 Guava 的 **`Lists.partition(items, 500)`** 按每批 500 条切分后循环写入，既快又可控：
 
 ```java
 for (List<OrderItem> batch : Lists.partition(items, 500)) {
@@ -366,52 +240,15 @@ for (List<OrderItem> batch : Lists.partition(items, 500)) {
 }
 ```
 
-## SQL 日志
+### 生产环境不要全量打印 SQL 日志
 
-开发环境可以打开 SQL 日志。
+开发环境打开 MyBatis SQL 日志方便调试，但生产环境绝不能全量打印所有 SQL 和参数：一是磁盘日志量瞬间爆炸、拖慢接口，二是参数里往往包含手机号、收货地址、Token 等敏感隐私。生产可观测性应依靠 **MySQL 慢查询日志 + APM 链路监控 + 关键业务埋点**，日志里保留接口名、业务 ID、耗时、异常与 `traceId` 即可。
 
-但生产环境不要直接打印所有 SQL 和参数。
+## 用 Flyway 管理数据库结构演进
 
-原因：
+代码和表结构必须同步版本化，绝不能改了 Java 实体类却忘记交 SQL，或者手动连生产库改完表不留痕。引入 **Flyway** 后，它会在库里自动维护一张 `flyway_schema_history` 元数据表，应用启动时按版本号顺序自动执行未跑过的迁移脚本并校验 MD5 防止篡改。
 
-- 日志量巨大。
-- 可能泄露手机号、地址、token。
-- 影响性能。
-
-生产更适合：
-
-- 慢 SQL 日志。
-- APM。
-- 关键业务埋点。
-- traceId 串联。
-
-日志里至少保留：
-
-```text
-接口名。
-业务 ID。
-耗时。
-异常。
-traceId。
-```
-
-## Flyway 管结构
-
-Java 代码新增字段时，必须配 migration。
-
-比如实体新增：
-
-```java
-private LocalDateTime payExpireTime;
-```
-
-要有：
-
-```text
-V3__add_order_payment_deadlines.sql
-```
-
-内容：
+例如实体新增 `private LocalDateTime payExpireTime;`，就在 `src/main/resources/db/migration/` 下配一条 `V3__add_order_payment_deadlines.sql`（遵循“加可空列 -> 回填 -> 改非空”三步安全法）：
 
 ```sql
 alter table orders
@@ -425,28 +262,16 @@ alter table orders
     modify column pay_expire_time datetime not null;
 ```
 
-不要只改 Java，不改数据库。
+## MySQL 与 Redis / MQ 的提交后一致性边界
 
-也不要手动改库后忘记提交 SQL。
+不管是删 Redis 缓存还是发 RabbitMQ 事件，有一条铁律绝对不能破：**外部副作用必须发生在 MySQL 本地事务真正 `COMMIT` 之后**。
 
-## Redis 与 MySQL 一致性
+如果在事务还没提交时就提前删缓存或发 MQ，一旦事务后续抛异常回滚，或者在提交前瞬间有其他请求读到旧数据库并回填缓存、消费者提前收到消息却查不到尚未提交的订单，系统就会立刻陷入数据不一致。
 
-常见策略：
-
-```text
-读：
-    先查 Redis。
-    未命中查 MySQL。
-    回填 Redis。
-
-写：
-    先写 MySQL。
-    事务提交后删除 Redis。
-```
-
-事务提交后删缓存：
+在 Spring 事务方法里，可以借助 **`TransactionSynchronizationManager.registerSynchronization(...)`** 注册一个 **`TransactionSynchronization`** 回调，将动作挂载到当前线程的事务同步器里，由 Spring 事务管理器在底层 JDBC `commit()` 成功后统一回调 `afterCommit()`：
 
 ```java
+// 1. 事务提交后再删除 Redis 缓存（Cache-Aside 写路径）
 @Transactional(rollbackFor = Exception.class)
 public void updateProduct(UpdateProductCommand command) {
     productMapper.updateById(command.toEntity());
@@ -458,29 +283,8 @@ public void updateProduct(UpdateProductCommand command) {
         }
     });
 }
-```
 
-不要在事务还没提交时删缓存。
-
-否则可能：
-
-```text
-缓存删了。
-数据库事务回滚。
-其他请求读到旧数据库，又把旧值写回缓存。
-```
-
-## MQ 与 MySQL 一致性
-
-订单创建后发 MQ：
-
-```text
-订单事务提交成功后，再发送消息。
-```
-
-学习项目可以用：
-
-```java
+// 2. 事务提交后再发送 MQ 事件（轻量学习/非强一致链路）
 TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
     @Override
     public void afterCommit() {
@@ -489,73 +293,4 @@ TransactionSynchronizationManager.registerSynchronization(new TransactionSynchro
 });
 ```
 
-生产核心链路更推荐：
-
-```text
-事务内写业务表 + message_outbox。
-后台发送 outbox。
-publisher confirm 成功后标记 SENT。
-```
-
-MySQL 是最终事实，MQ 是异步传播。
-
-不要让 MQ 消息先于数据库事务提交。
-
-## Mapper 注释规范
-
-Mapper 方法建议写清楚：
-
-```java
-/**
- * 支付订单。
- *
- * <p>并发控制：只有待支付且未过期订单才能更新成功。</p>
- * <p>返回值：1 表示支付状态更新成功，0 表示订单状态已变化或已过期。</p>
- * <p>索引：通过主键 id 定位订单。</p>
- */
-int payOrder(@Param("userId") Long userId,
-             @Param("orderId") Long orderId);
-```
-
-这样后面看 Mapper 就知道：
-
-- 这条 SQL 的业务语义。
-- 返回值怎么用。
-- 并发条件是什么。
-- 是否依赖索引。
-
-## Java 接入检查清单
-
-- [ ] 数据库连接池大小是否合理。
-- [ ] URL 时区和字符集是否明确。
-- [ ] Service 是否负责事务边界。
-- [ ] Mapper 是否只负责 SQL。
-- [ ] 条件更新是否检查影响行数。
-- [ ] 唯一键冲突是否转成业务异常。
-- [ ] 深分页是否避免。
-- [ ] 批量操作是否限制大小。
-- [ ] 生产是否避免全量 SQL 日志。
-- [ ] 数据库结构是否用 Flyway 管。
-- [ ] 写 MySQL 后是否处理 Redis 缓存一致性。
-- [ ] 事务提交后才发送 MQ 或写 outbox。
-- [ ] Mapper 注释是否说明 SQL 语义和索引。
-
-## 去空话检查
-
-这篇没有停在“Java 要合理连接 MySQL”。
-
-它把 Java 接入拆到了工程边界：
-
-- 连接池配置和耗尽风险。
-- Service 事务边界。
-- Mapper SQL 和注释。
-- 条件更新返回值。
-- 异常转换。
-- 分页和批量。
-- Flyway 结构迁移。
-- Redis / MQ 和 MySQL 的一致性边界。
-
-## 参考
-
-- [MySQL Optimizing Queries with EXPLAIN](https://dev.mysql.com/doc/refman/8.4/en/using-explain.html)
-- [MySQL Slow Query Log](https://dev.mysql.com/doc/refman/8.4/en/slow-query-log.html)
+对于核心交易链路（不允许因 `afterCommit()` 执行瞬间 JVM 宕机或 MQ 断网而丢消息），生产标准方案是**本地消息表（Outbox）**：在同一个 MySQL 事务内同时写业务表和 `message_outbox` 表 -> 后台定时轮询或 Binlog 监听投递到 MQ -> 收到 Broker 的 Publisher Confirm 后再把 Outbox 标记为 `SENT`。始终记住：**MySQL 是最终事实，MQ 只是异步传播通道**。

@@ -5,49 +5,17 @@ sidebarTitle: 索引与 EXPLAIN
 
 # MySQL 索引与 EXPLAIN
 
-> 索引不是“给字段加速”，而是“给某条 SQL 设计访问路径”。`EXPLAIN` 不是背字段，而是确认 MySQL 有没有按你预期的路径读数据。
+建索引很容易，难的是搞清楚“这条 SQL 到底有没有用上索引、用到了联合索引的第几列、扫了多少行、有没有回表或落盘排序”。这篇笔记从工程代价出发，把联合索引的排列规律、最容易踩坑的失效写法，以及 `EXPLAIN` 逐列诊断方法一次讲透。
 
+## 索引的工程代价：为什么不能见字段就建
 
-## 索引的工程代价
+索引本质是用额外空间和写入开销换读取速度。每增加一棵二级索引 B+Tree，都会同步增加六项成本：磁盘空间占用、InnoDB Buffer Pool 内存挤占、`INSERT` 写入成本、`DELETE` 标记删除成本、`UPDATE` 更新索引列时触发页分裂的成本，以及优化器分析执行计划的选择成本。
 
-索引能提升查询，但不是免费的。
+工程上的取舍很直接：读多写少的查询表可以多配几条精准索引；写多读少的流水、日志表必须克制；高频核心接口值得定制联合索引甚至覆盖索引；低频后台管理查询，不一定值得为了它拖慢全表写入。
 
-每多一个索引，就会增加：
+## 单列索引 vs 联合索引与最左前缀原则
 
-- 磁盘占用。
-- Buffer Pool 压力。
-- 插入成本。
-- 删除成本。
-- 更新索引字段的成本。
-- 优化器选择成本。
-
-所以：
-
-```text
-读多写少，可以多一些索引。
-写多读少，索引必须克制。
-高频 SQL，值得定制索引。
-低频后台 SQL，不一定值得牺牲写入。
-```
-
-## 单列索引和联合索引
-
-单列索引：
-
-```sql
-create index idx_orders_user_id on orders(user_id);
-```
-
-联合索引：
-
-```sql
-create index idx_orders_user_status_time
-    on orders(user_id, status, create_time);
-```
-
-在业务系统里，真正有价值的往往是联合索引。
-
-因为查询通常不是只按一个字段：
+单列索引（`create index idx_orders_user_id on orders(user_id);`）在真实业务里往往不够用，因为线上查询几乎都是多条件组合加排序：
 
 ```sql
 select id, order_no, status, create_time
@@ -58,161 +26,28 @@ order by create_time desc
 limit 20;
 ```
 
-这个 SQL 更适合：
+对这条 SQL 来说，建一条联合索引 `create index idx_orders_user_status_time on orders(user_id, status, create_time);` 的收益远大于分别建 `idx_user_id`、`idx_status`、`idx_create_time` 三条单列索引——后者在多数情况下优化器只会挑其中一条来用（极少数情况才会走成本较高的 Index Merge 索引合并），另外两条完全浪费；而联合索引可以把过滤和排序在一棵 B+Tree 里一次完成。
 
-```sql
-create index idx_orders_user_status_time
-    on orders(user_id, status, create_time);
-```
+### 最左前缀原则的底层原因
 
-而不是三个单列索引：
+联合索引 `(user_id, status, create_time)` 在 B+Tree 叶子节点里是**严格按从左到右的字典序**排列的：先按 `user_id` 排序，同一个 `user_id` 内部再按 `status` 排序，两者都相同时再按 `create_time` 排序。就像一本按“姓 -> 名 -> 出生年份”编排的电话簿：
 
-```sql
-create index idx_user_id on orders(user_id);
-create index idx_status on orders(status);
-create index idx_create_time on orders(create_time);
-```
+- `where user_id = ?`：命中第一列，直接定位区间。
+- `where user_id = ? and status = ?`：命中前两列，进一步缩小区间。
+- `where user_id = ? and status = ? order by create_time desc`：前两列等值锁定后，区间内的 `create_time` 天然有序，逆序扫前 20 条即可停下，省去排序。
+- `where status = ?`：跳过最左列 `user_id`，在整棵树里 `status` 并不是全局有序的，无法利用 B+Tree 二分定位。
 
-## 最左前缀原则
+### 联合索引列顺序的通用排法
 
-联合索引：
+通常遵循 **`等值过滤列 -> 范围条件列 / 排序列 -> 覆盖展示列`**，但最终必须贴合真实 SQL：
 
-```sql
-create index idx_user_status_time
-    on orders(user_id, status, create_time);
-```
+1. **用户订单列表**：`where user_id = #{userId} order by create_time desc limit 20`，建 `idx_orders_user_time(user_id, create_time)`。`user_id` 做等值定位，`create_time` 承接倒序分页。
+2. **后台状态筛选**：`where status = #{status} and create_time >= #{startTime} and create_time < #{endTime} order by create_time desc limit 20`，建 `idx_orders_status_time(status, create_time)`。`status` 等值收敛，`create_time` 兼顾范围与排序。
+3. **超时订单扫描**：`where status = 'PENDING_PAYMENT' and close_deadline_time <= now() order by close_deadline_time limit 100`，建 `idx_orders_status_close_deadline(status, close_deadline_time)`，精准服务超时关单任务。
 
-能比较好支持：
+### 范围条件之后的列为什么容易“截断”
 
-```sql
-where user_id = ?
-```
-
-```sql
-where user_id = ?
-  and status = ?
-```
-
-```sql
-where user_id = ?
-  and status = ?
-order by create_time desc
-```
-
-不适合：
-
-```sql
-where status = ?
-```
-
-因为它没有从最左列 `user_id` 开始。
-
-记忆：
-
-```text
-联合索引像一本按 user_id、status、create_time 排序的电话簿。
-你不提供 user_id，直接找 status，很难利用这本电话簿的有序性。
-```
-
-## 联合索引顺序怎么排
-
-常见顺序：
-
-```text
-等值过滤字段
-  -> 范围字段
-  -> 排序字段
-  -> 覆盖查询字段
-```
-
-但不是死规则，要看具体 SQL。
-
-### 用户订单列表
-
-SQL：
-
-```sql
-select id, order_no, status, payable_amount, create_time
-from orders
-where user_id = #{userId}
-order by create_time desc
-limit 20;
-```
-
-索引：
-
-```sql
-create index idx_orders_user_time
-    on orders(user_id, create_time);
-```
-
-原因：
-
-```text
-user_id 过滤某个用户。
-create_time 支撑这个用户下的倒序分页。
-```
-
-### 后台状态筛选
-
-SQL：
-
-```sql
-select id, order_no, user_id, status, create_time
-from orders
-where status = #{status}
-  and create_time >= #{startTime}
-  and create_time < #{endTime}
-order by create_time desc
-limit 20;
-```
-
-索引：
-
-```sql
-create index idx_orders_status_time
-    on orders(status, create_time);
-```
-
-原因：
-
-```text
-status 是等值。
-create_time 是范围和排序。
-```
-
-### 超时订单扫描
-
-SQL：
-
-```sql
-select id
-from orders
-where status = 'PENDING_PAYMENT'
-  and close_deadline_time <= now()
-order by close_deadline_time
-limit 100;
-```
-
-索引：
-
-```sql
-create index idx_orders_status_close_deadline
-    on orders(status, close_deadline_time);
-```
-
-这就是订单超时关闭场景里的典型索引。
-
-## 范围条件后的字段
-
-联合索引：
-
-```sql
-create index idx_status_time_user
-    on orders(status, create_time, user_id);
-```
-
-SQL：
+假设建了 `idx_status_time_user(status, create_time, user_id)`，但 SQL 写的是：
 
 ```sql
 where status = 'PAID'
@@ -220,302 +55,47 @@ where status = 'PAID'
   and user_id = 10001
 ```
 
-`status` 是等值。
+在 `status = 'PAID'` 且 `create_time >= '2026-06-01'` 的连续叶子区间里，`user_id` 是乱序分布的，所以 `user_id` 无法继续缩小 B+Tree 扫描范围（只能依靠索引下推 ICP 在扫描时顺带过滤，减少无效回表）。如果高频按用户查，应该把等值列全部放到范围列前面：`idx_user_status_time(user_id, status, create_time)`。
 
-`create_time` 是范围。
+### 覆盖索引与低选择性字段
 
-`user_id` 在范围字段后面，通常很难继续充分利用来缩小索引扫描范围。
+- **覆盖索引**：当查询 `select id, order_no, status, create_time from orders where user_id = #{userId} order by create_time desc limit 20` 所需列全在索引里时，建 `idx_user_time_cover(user_id, create_time, id, order_no, status)` 可以直接免去回表。但绝不要把整张表的字段全塞进索引，只给高频、稳定、返回列少的查询做覆盖。
+- **低选择性字段**：像 `deleted`（0/1）、`gender`（男/女）或枚举值极少的 `status`，单独建 `idx_orders_deleted` 几乎筛不掉多少行，优化器算下来回表不如全表扫，会直接放弃它。通常视查询场景放进联合索引（如 `idx_orders_user_deleted_time(user_id, deleted, create_time)`），也不要机械地把 `deleted` 塞进每张表的第二列。
 
-所以如果常按用户查：
+## 常见索引失效场景拆解
 
-```sql
-where user_id = ?
-  and status = ?
-  and create_time >= ?
-```
-
-更适合：
+### 1. 函数包裹或对索引列做算术运算
 
 ```sql
-create index idx_user_status_time
-    on orders(user_id, status, create_time);
-```
-
-## 覆盖索引
-
-如果查询所需字段都在索引里，MySQL 可能不需要回表。
-
-SQL：
-
-```sql
-select id, order_no, status, create_time
-from orders
-where user_id = #{userId}
-order by create_time desc
-limit 20;
-```
-
-覆盖索引：
-
-```sql
-create index idx_user_time_cover
-    on orders(user_id, create_time, id, order_no, status);
-```
-
-优点：
-
-```text
-减少回表。
-高频列表查询可能更快。
-```
-
-代价：
-
-```text
-索引更大。
-写入更慢。
-维护成本更高。
-```
-
-不要为了覆盖索引把所有字段都塞进去。
-
-只给高频、稳定、字段少的查询做覆盖索引。
-
-## 低选择性字段
-
-低选择性字段比如：
-
-```text
-deleted: 0/1
-gender: male/female
-status: 少数几个值
-```
-
-单独建索引通常收益有限：
-
-```sql
-create index idx_orders_deleted on orders(deleted);
-```
-
-如果大部分数据都是：
-
-```text
-deleted = 0
-```
-
-这个索引筛不掉多少行。
-
-更常见做法是放进联合索引：
-
-```sql
-create index idx_orders_user_deleted_time
-    on orders(user_id, deleted, create_time);
-```
-
-是否把 `deleted` 放进联合索引，要看数据量和 SQL。
-
-不要机械地所有逻辑删除表都把 `deleted` 放第二列。
-
-## 常见索引失效写法
-
-### 函数包裹字段
-
-错误：
-
-```sql
+-- 失效：函数或表达式破坏了 B+Tree 原始有序性
 where date(create_time) = '2026-06-01'
-```
+where amount + 10 > 100
 
-更好：
-
-```sql
+-- 有效：把计算移到右侧常量上，保持索引列裸露
 where create_time >= '2026-06-01 00:00:00'
   and create_time < '2026-06-02 00:00:00'
-```
-
-原因：
-
-```text
-不要对索引字段做函数计算。
-把计算放到常量侧。
-```
-
-### LIKE 索引失效场景
-
-`LIKE` 能不能用索引，关键看能不能从索引左边开始定位。
-
-普通 B+Tree 索引按字符串从左到右排序。
-
-所以前缀匹配比较友好：
-
-```sql
-where username like 'alice%'
-```
-
-它可以定位到 `alice` 开头的一段范围。
-
-下面这些场景常见地无法有效使用普通 B+Tree 索引。
-
-#### 左模糊
-
-不推荐：
-
-```sql
-where username like '%alice'
-```
-
-原因：
-
-```text
-不知道字符串左边是什么，B+Tree 没法从有序索引的起点定位。
-```
-
-#### 前后模糊
-
-不推荐：
-
-```sql
-where username like '%alice%'
-```
-
-这类“包含搜索”通常会变成大量扫描。
-
-#### 函数包裹后再 LIKE
-
-不推荐：
-
-```sql
-where lower(username) like 'alice%'
-```
-
-如果一定要大小写归一：
-
-- 写入时保存规范化字段，比如 `username_lower`。
-- 或使用合适的 collation。
-- 或考虑搜索系统。
-
-#### 参数拼接导致左模糊
-
-很多 Java 代码最后会变成：
-
-```sql
-where product_name like concat('%', #{keyword}, '%')
-```
-
-这就是前后模糊。
-
-小表可以接受。
-
-商品、订单、用户这类大表要谨慎。
-
-#### 联合索引中前导列没命中
-
-索引：
-
-```sql
-key idx_user_status_name(user_id, status, username)
-```
-
-如果 SQL 是：
-
-```sql
-where username like 'alice%'
-```
-
-它没有命中联合索引的左侧列 `user_id`、`status`，很难充分利用这个联合索引。
-
-更适合：
-
-```sql
-where user_id = #{userId}
-  and status = 1
-  and username like 'alice%'
-```
-
-#### 选择性太差
-
-即使是前缀匹配，也不一定总会走索引：
-
-```sql
-where product_name like '手机%'
-```
-
-如果“手机”开头的数据占全表很大比例，优化器可能认为走索引再回表不划算。
-
-所以要看：
-
-- `EXPLAIN` 的 `type`。
-- `key` 是否命中预期索引。
-- `rows` 是否过大。
-- 是否大量回表。
-
-如果要任意包含搜索：
-
-- 小数据量可以接受。
-- 中大数据量考虑全文索引或搜索引擎。
-- 或设计专门搜索表。
-
-不要为了模糊搜索给所有字段乱建普通索引。
-
-普通 B+Tree 索引最擅长的是：
-
-```sql
-where username = 'alice'
-where username like 'alice%'
-where username >= 'alice' and username < 'alicf'
-```
-
-### 隐式类型转换
-
-字段是 bigint：
-
-```sql
-user_id bigint
-```
-
-查询却传字符串：
-
-```sql
-where user_id = '10001'
-```
-
-可能带来类型转换和索引问题。
-
-Java 里参数类型要和数据库字段对齐。
-
-### 对字段计算
-
-错误：
-
-```sql
-where amount + 10 > 100
-```
-
-更好：
-
-```sql
 where amount > 90
 ```
 
-### 不符合最左前缀
+### 2. `LIKE` 模糊查询的六种陷阱
 
-索引：
+普通 B+Tree 索引按字符串从左到右逐字符排序，因此它只擅长精确等值和前缀匹配（`where username = 'alice'`、`where username like 'alice%'`，后者本质等价于 `where username >= 'alice' and username < 'alicf'`）。以下六种情况会让普通索引失效或退化：
 
-```sql
-key idx_user_status_time(user_id, status, create_time)
-```
+- **左模糊**：`where username like '%alice'`，最左侧字符未知，B+Tree 找不到起始定位点。
+- **前后模糊**：`where username like '%alice%'`，或者 Java/MyBatis 里常见的 `where product_name like concat('%', #{keyword}, '%')`，全表或全索引扫描，小表可忍、大表必慢。
+- **函数包裹后再 `LIKE`**：`where lower(username) like 'alice%'`。需要忽略大小写时，要么写入时同步存规范化列 `username_lower`，要么在建表时选用大小写不敏感的字符序（如 `utf8mb4_0900_ai_ci`）。
+- **联合索引跳过前导列**：索引为 `(user_id, status, username)`，只写 `where username like 'alice%'` 无法定位；必须带上左侧等值条件 `where user_id = #{userId} and status = 1 and username like 'alice%'`。
+- **前缀选择性太差**：即使是 `where product_name like '手机%'`，如果库里一半商品都以“手机”开头，优化器评估走索引回表代价高于全表扫，依然会放弃索引。
 
-不适合：
+业务确实需要任意包含搜索时，小数据量可限定范围接受，中大数据量应考虑 MySQL 全文索引、专门搜索表或 Elasticsearch，不要为了模糊搜索给普通列乱建 B+Tree 索引。
 
-```sql
-where status = 'PAID'
-```
+### 3. 隐式类型转换与破坏最左前缀
 
-要么调整 SQL，要么根据真实场景新增另一个索引。
+字段是 `user_id bigint` 却传字符串 `where user_id = '10001'`，或者更危险的反例——索引列是 `varchar` 却传整数 `where order_no = 10001`。MySQL 在比较字符串和数字时会自动把字符串转为浮点数，等价于对 `varchar` 索引列套了函数，直接导致全表扫描。Java 层的参数类型必须和数据库字段类型严格对齐。同样，联合索引 `(user_id, status, create_time)` 如果只查 `where status = 'PAID'`，要么改 SQL 补前导条件，要么按真实高频需求另建索引。
 
-## `EXPLAIN` 怎么用
+## `EXPLAIN` 与 `EXPLAIN ANALYZE` 逐列诊断
 
-基础：
+验证索引有没有生效，跑一次 `EXPLAIN` 就能看到优化器最终敲定的执行计划：
 
 ```sql
 explain
@@ -526,119 +106,42 @@ order by create_time desc
 limit 20;
 ```
 
-MySQL 8 也可以：
+MySQL 8.0.18+ 还提供了 **`EXPLAIN ANALYZE`**，它会**真正执行这条 SQL** 并打印出每个算子的实际耗时、实际扫描行数和循环次数，比预估值准确得多——但正因为它会真实执行，生产环境对大查询和写语句必须极其谨慎。
 
-```sql
-explain analyze
-select ...
-```
+### 七个必看字段
 
-`EXPLAIN ANALYZE` 会实际执行查询并输出执行统计。
-
-生产环境要谨慎，尤其是写 SQL 或大查询。
-
-## `EXPLAIN` 重点字段
-
-最少看这些：
-
-| 字段 | 关注点 |
+| 字段 | 底层含义与排查重点 |
 | --- | --- |
-| `type` | 访问类型，是否全表扫描 |
-| `possible_keys` | 理论可能用哪些索引 |
-| `key` | 实际用了哪个索引 |
-| `key_len` | 使用了索引的多少部分 |
-| `rows` | 预估扫描行数 |
-| `filtered` | 条件过滤比例估算 |
-| `Extra` | 额外操作，如 filesort、temporary、index condition |
+| `type` | 访问方式，直接反映查询复杂度（从最优到最差：`system/const` -> `eq_ref` -> `ref` -> `range` -> `index` -> `ALL`） |
+| `possible_keys` | 优化器认为理论上可能用到的候选索引 |
+| `key` | 经过基于统计信息的成本模型计算后，实际选中的索引 |
+| `key_len` | **实际用到的索引字节长度**。排查联合索引到底命中了几列全靠它（如 `bigint not null` 占 8 字节，可空加 1 字节；`utf8mb4` 下 `varchar(N)` 占 $4N + 2$ 字节） |
+| `rows` | 优化器预估需要扫描的行数，即使 `key` 不为空，`rows` 高达几十万依然会慢 |
+| `filtered` | 存储引擎返回的行中，在 Server 层再过滤后预计剩余的百分比 |
+| `Extra` | 附加执行细节，决定是否回表、是否排序、是否建临时表 |
 
-不要只看 `key`。
+### `type` 级别怎么判断
 
-还要看：
-
-```text
-用了索引，但扫描 rows 仍然很大吗？
-用了索引，但 Extra 有 Using filesort 吗？
-用了索引，但返回字段导致大量回表吗？
-```
-
-## `type` 怎么看
-
-大致从好到差：
-
-```text
-system / const
-eq_ref
-ref
-range
-index
-ALL
-```
-
-常见解释：
-
-| type | 含义 | 工程判断 |
+| `type` 值 | 含义 | 工程判断 |
 | --- | --- | --- |
-| `const` | 主键或唯一索引等值查一行 | 很好 |
-| `ref` | 普通索引等值匹配 | 常见且可接受 |
-| `range` | 索引范围扫描 | 常见，关注 rows |
-| `index` | 扫整个索引 | 可能有风险 |
-| `ALL` | 全表扫描 | 大表要重点排查 |
+| `const` | 主键或唯一索引等值匹配，最多命中 1 行 | 最理想 |
+| `eq_ref` | 多表联查时，被驱动表通过主键或唯一非空索引关联 | 非常理想 |
+| `ref` | 非唯一索引（或联合索引左前缀）等值匹配 | 常见且健康 |
+| `range` | 索引范围扫描（`>`、`<`、`between`、`in`、`like 'abc%'`） | 常见，需结合 `rows` 看区间大小 |
+| `index` | 扫描整棵索引树（常见于覆盖索引全扫） | 大表有风险，需关注行数 |
+| `ALL` | 全表扫描聚簇索引 | 几十行的小表正常，大表高频接口必须处理 |
 
-`ALL` 不一定永远错。
+### `Extra` 常见信号拆解
 
-如果表只有几十行，全表扫很正常。
+- **`Using index`**：触发覆盖索引，查询列全部在二级索引里拿到，无需回表，是极好的信号。
+- **`Using index condition`**：触发**索引条件下推（ICP）**，InnoDB 在扫描二级索引时就提前用索引里的其他条件过滤掉不满足的记录，减少无谓的回表次数。
+- **`Using where`**：存储引擎把行返回给 Server 层后，Server 层再做 `WHERE` 过滤。本身不算坏事，要结合 `rows` 看是否扫了太多无用行。
+- **`Using filesort`**：无法直接利用索引顺序输出，需要额外排序（小结果集在内存 `sort_buffer` 里完成，并非一定写磁盘文件）。看到它不用慌，看清排序行数和 `LIMIT` 大小再决定是否调整索引。
+- **`Using temporary`**：需要创建内部临时表（常见于复杂 `GROUP BY`、`DISTINCT`、跨表排序），大数据量时容易落盘拖垮性能，需重点优化。
 
-但大表高频接口出现 `ALL`，一般要处理。
+## 三个典型生产案例
 
-## `Extra` 常见值
-
-### `Using index`
-
-通常表示覆盖索引。
-
-也就是查询字段可以从索引里拿到，不必回表。
-
-这是好信号。
-
-### `Using where`
-
-表示存储引擎返回数据后，MySQL 层还要做 where 过滤。
-
-不一定坏，要结合 `rows` 看。
-
-### `Using filesort`
-
-表示需要额外排序。
-
-不一定真的写磁盘文件。
-
-不要看到它就慌。
-
-要问：
-
-```text
-排序数据量有多大？
-limit 是否很小？
-能不能用索引顺序避免？
-```
-
-### `Using temporary`
-
-表示用了临时表。
-
-常见于复杂 `group by`、`distinct`、排序。
-
-大数据量时要重点关注。
-
-### `Using index condition`
-
-表示使用了索引条件下推。
-
-通常是 MySQL 优化器在尽量减少回表。
-
-## 案例：用户订单列表
-
-SQL：
+### 案例一：用户订单列表
 
 ```sql
 select id, order_no, status, payable_amount, create_time
@@ -648,39 +151,9 @@ order by create_time desc
 limit 20;
 ```
 
-理想索引：
+配上 `idx_orders_user_time(user_id, create_time)` 后，理想执行计划是 `key = idx_orders_user_time`，`type = ref`（或 `range`），`rows` 接近该用户实际订单数，且无大范围 `Using filesort`。如果 `key = null`，按四项逐一排查：索引是否存在、参数类型是否一致、索引列是否被函数包裹、测试表数据量是否太小（几十行时优化器认为全表扫更快）。
 
-```sql
-create index idx_orders_user_time
-    on orders(user_id, create_time);
-```
-
-期望：
-
-```text
-key:
-    idx_orders_user_time
-
-type:
-    ref 或 range
-
-rows:
-    接近这个用户的订单数，而不是全表行数
-
-Extra:
-    尽量避免大范围 filesort
-```
-
-如果 `key = null`，先检查：
-
-- 索引是否存在。
-- where 字段类型是否一致。
-- SQL 是否函数包裹字段。
-- 数据量是否太小导致优化器选择全表扫。
-
-## 案例：后台按状态查
-
-SQL：
+### 案例二：后台按状态和时间范围查
 
 ```sql
 select id, order_no, user_id, status, create_time
@@ -692,72 +165,22 @@ order by create_time desc
 limit 50;
 ```
 
-索引：
+即使命中了 `idx_orders_status_time(status, create_time)`，如果一天内 `PAID` 订单本身就有几百万行（跑一下同条件的 `select count(*)` 就能确认），单靠加索引也无法让深翻页瞬间变快。此时应从业务和架构层入手：增加更细筛选条件、按时间分区或冷热归档、后台导出改异步任务、统计口径做预聚合。
+
+### 案例三：深分页的两种改法
+
+`limit 100000, 20` 必须扫过并丢弃前 10 万行。首选改**游标分页**：
 
 ```sql
-create index idx_orders_status_time
-    on orders(status, create_time);
-```
-
-如果这条 SQL 很慢，别急着加更多索引。
-
-先看：
-
-```sql
-explain select ...
-```
-
-再看：
-
-```sql
-select count(*)
-from orders
-where status = 'PAID'
-  and create_time >= '2026-06-01 00:00:00'
-  and create_time < '2026-06-02 00:00:00';
-```
-
-如果一天内 `PAID` 订单本来就几百万，索引也不能让它瞬间变快。
-
-可能要：
-
-- 增加更细筛选条件。
-- 做按时间分区或归档。
-- 后台异步导出。
-- 报表预聚合。
-
-## 案例：深分页
-
-慢 SQL：
-
-```sql
-select id, order_no, create_time
-from orders
-where user_id = 10001
-order by id
-limit 100000, 20;
-```
-
-问题：
-
-```text
-MySQL 要先找到并跳过前 100000 行。
-```
-
-改游标分页：
-
-```sql
+-- 按主键游标
 select id, order_no, create_time
 from orders
 where user_id = 10001
   and id > #{lastId}
 order by id
 limit 20;
-```
 
-如果按时间倒序：
-
-```sql
+-- 按时间倒序游标（配合 idx_orders_user_time）
 select id, order_no, create_time
 from orders
 where user_id = 10001
@@ -766,177 +189,20 @@ order by create_time desc
 limit 20;
 ```
 
-索引：
+如果后台确实必须支持任意跳页，可采用**先查 ID 再回表**（两步查或延迟关联）：第一步 `select id from orders where status = 'PAID' order by create_time desc limit 100000, 20` 纯走二级覆盖索引拿到 20 个主键，第二步 `select id, order_no, user_id, status, payable_amount, create_time from orders where id in (...)` 只回表 20 行。但深分页本质仍要跳过大量索引项，产品上同步限制最大翻页深度才治本。
 
-```sql
-create index idx_orders_user_time
-    on orders(user_id, create_time);
-```
+## 索引设计、清理与常见误区
 
-## 案例：只查 ID 再回表
+设计新索引时按七步闭环推进：
 
-后台必须跳页时，可以先查 ID：
+<NoteFlow :steps="[
+  { title: '1. 写出核心 SQL', desc: '先落真实查询语句，标出等值条件、范围条件、排序列和返回列。' },
+  { title: '2. 设计联合索引', desc: '例如 where user_id=? and status=? and create_time<? order by create_time desc -> 建 (user_id, status, create_time)。' },
+  { title: '3. EXPLAIN 验证', desc: '核对 key、key_len、type、rows 与 Extra，确认符合预期。' },
+  { title: '4. 真实数据量压测', desc: '测试库 1000 行和生产库 1000 万行执行计划可能截然不同，必须用接近真实分布的数据测耗时。' },
+  { title: '5. 权衡覆盖与写代价', desc: '高频列表可评估扩展覆盖索引 (user_id, status, create_time, id, order_no)，确认写入成本可接受。' }
+]" />
 
-```sql
-select id
-from orders
-where status = 'PAID'
-order by create_time desc
-limit 100000, 20;
-```
+索引也不是建了就一辈子不动。定期通过 `show index from orders;` 配合 `sys.schema_unused_indexes` 与慢日志清理长期无用的冗余索引。但删索引前必须确认五件事：有没有线上 SQL 用到、有没有低频定时任务用到、有没有承载**唯一约束**语义（唯一索引绝不能随便删）、是否关联外键、是否是关键排障 SQL 依赖的索引。
 
-再根据 ID 查详情：
-
-```sql
-select id, order_no, user_id, status, payable_amount, create_time
-from orders
-where id in (...);
-```
-
-这样第一步可以利用更小的索引扫描，减少大字段回表。
-
-但这不是银弹。
-
-深分页本质还是要跳过很多数据。
-
-产品上也应该限制最大翻页深度。
-
-## 索引设计流程
-
-建议流程：
-
-```text
-1. 写出核心 SQL。
-2. 标出等值条件、范围条件、排序字段、返回字段。
-3. 设计联合索引。
-4. 用 EXPLAIN 看 key、type、rows、Extra。
-5. 用真实数据量测耗时。
-6. 判断是否需要覆盖索引。
-7. 判断索引写入成本是否可接受。
-```
-
-例子：
-
-```sql
-select id, order_no, status, create_time
-from orders
-where user_id = ?
-  and status = ?
-  and create_time < ?
-order by create_time desc
-limit 20;
-```
-
-标注：
-
-```text
-等值：
-    user_id、status
-
-范围 + 排序：
-    create_time
-
-返回：
-    id、order_no、status、create_time
-```
-
-索引：
-
-```sql
-create index idx_orders_user_status_time
-    on orders(user_id, status, create_time);
-```
-
-如果这是高频列表，可以考虑覆盖：
-
-```sql
-create index idx_orders_user_status_time_cover
-    on orders(user_id, status, create_time, id, order_no);
-```
-
-是否值得，要看实际压力。
-
-## 删除无用索引
-
-索引不是建了就永远保留。
-
-可以查看：
-
-```sql
-show index from orders;
-```
-
-以及通过监控和慢 SQL 判断哪些索引长期不用。
-
-删除前要确认：
-
-- 是否有线上 SQL 用到。
-- 是否有定时任务用到。
-- 是否有唯一约束语义。
-- 是否影响外键。
-- 是否是低频但关键的排障 SQL。
-
-不要只因为“看起来没人用”就删。
-
-唯一索引尤其要谨慎，因为它不仅是性能工具，还是业务约束。
-
-## 常见误区
-
-### 每个 where 字段都单独建索引
-
-多个单列索引通常不如一个匹配 SQL 的联合索引。
-
-### 只看 `key` 不看 `rows`
-
-用了索引但扫描 200 万行，仍然可能慢。
-
-### 看到 `Using filesort` 就一定要优化
-
-小结果集排序可以接受。
-
-要看数据量和耗时。
-
-### 为了覆盖索引塞所有字段
-
-索引变大，写入变慢。
-
-覆盖索引只给高频、稳定查询。
-
-### 忽略数据分布
-
-同样的 SQL，在测试库 1000 行和生产库 1000 万行表现完全不同。
-
-优化要用接近真实的数据量判断。
-
-## 索引检查清单
-
-- [ ] 每个索引都能对应一条真实 SQL。
-- [ ] 联合索引从等值条件开始。
-- [ ] 范围字段后面的字段没有被过度指望。
-- [ ] 排序字段是否能利用索引顺序。
-- [ ] 低选择性字段没有单独乱建索引。
-- [ ] 高频查询是否需要覆盖索引。
-- [ ] 写多表的索引数量是否克制。
-- [ ] 慢 SQL 跑过 `EXPLAIN`。
-- [ ] `type`、`key`、`rows`、`Extra` 都看过。
-- [ ] 生产数据量和测试数据量差异被考虑过。
-
-## 去空话检查
-
-这篇没有只说“索引能优化查询”。
-
-每个点都要求落到：
-
-- 哪条 SQL。
-- 哪个索引。
-- 为什么这个顺序。
-- `EXPLAIN` 看什么字段。
-- 写入成本是什么。
-- 慢分页怎么改。
-
-如果一个索引说不出服务哪条 SQL，就不应该出现在设计里。
-
-## 参考
-
-- [MySQL Multiple-Column Indexes](https://dev.mysql.com/doc/refman/8.4/en/multiple-column-indexes.html)
-- [MySQL Optimizing Queries with EXPLAIN](https://dev.mysql.com/doc/refman/8.4/en/using-explain.html)
+最后顺手避开五个高频误区：不要给每个 `WHERE` 列各建一个单列索引；不要只看 `key` 不看 `rows`；不要看到小结果集 `Using filesort` 就强行加索引；不要为了覆盖把所有列塞进索引；不要用测试库几百行数据的 `EXPLAIN` 代表生产千万行数据的表现。
